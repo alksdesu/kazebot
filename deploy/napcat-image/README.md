@@ -15,4 +15,4 @@ sudo /opt/kazebot/deploy/napcat-image/build.sh --qq QQ_3.2.33_260902_amd64_01.de
 
 不传 `--machine-id` 时沿用机器上在跑的 `napcat*` 容器里的值，重建容器后 QQ 看到的仍是同一台机器；全新机器不传就用基础镜像自带的。`--tag` 可以换版本 tag，别名始终按 `image.env`。
 
-镜像里 QQ 的 `machine-id`、容器的 hostname（`bootstrap.sh` 的 `KAZEBOT_NAPCAT_HOSTNAME` / 实例 `.env` 的 `NAPCAT_HOSTNAME`）和挂进去的 `/app/.config/QQ` 卷一起构成 QQ 眼里的设备；升级镜像时保住这三样，登录态和设备 GUID 就能沿用，不用重新扫码。
+镜像里 QQ 的 `machine-id`、容器的 hostname（`bootstrap.sh` 的 `KAZEBOT_NAPCAT_HOSTNAME` / 实例 `.env` 的 `NAPCAT_HOSTNAME`）、网卡 MAC 和挂进去的 `/app/.config/QQ` 卷一起构成 QQ 眼里的设备；升级镜像时保住这几样，登录态和设备 GUID 就能沿用，不用重新扫码。MAC 只有多开实例要管：主实例跑 `--network host`，用的是宿主网卡；bridge 网络的容器在 docker 28 起不指定 MAC 就每次启动随机换一个，所以 `provision_instance.sh` 建容器时会固定一个（实例 `.env` 的 `NAPCAT_MAC_ADDRESS`，留空按宿主 machine-id 和实例名派生）。

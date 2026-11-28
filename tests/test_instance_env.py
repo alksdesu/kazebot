@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import importlib.util
 import logging
+import re
 import sys
 import types
 from pathlib import Path
@@ -91,6 +92,35 @@ class TestDeclaringInstanceEnv:
         assert PlatformDescriptor(id="x", display_name="X", short_name="X").instance_env == ()
 
 
+class TestDeclaringDeviceEnv:
+    @pytest.mark.parametrize("name", ["mac", "X-MAC", "2MAC", ""])
+    def test_a_name_that_is_not_upper_snake_is_refused(self, name: str) -> None:
+        with pytest.raises(ValueError, match="UPPER_SNAKE_CASE"):
+            PlatformDescriptor(id="x", display_name="X", short_name="X", device_env=(name,))
+
+    def test_a_single_string_is_refused_instead_of_read_letter_by_letter(self) -> None:
+        with pytest.raises(ValueError, match="must list env names"):
+            PlatformDescriptor(id="x", display_name="X", short_name="X", device_env="X_MAC")
+
+    def test_declared_names_are_frozen_into_a_tuple(self) -> None:
+        platform = PlatformDescriptor(id="x", display_name="X", short_name="X", device_env=["X_HOST", "X_MAC"])
+
+        assert platform.device_env == ("X_HOST", "X_MAC")
+
+    def test_a_device_name_is_instance_identity(self) -> None:
+        # 设备身份抄进共享组，组里别的实例重建容器时就可能顶着同一台设备上线。
+        other = PlatformDescriptor(id="x", display_name="X", short_name="X", device_env=("X_MAC",))
+
+        assert is_instance_env("X_MAC", [other]) is True
+        assert is_shareable_env("X_MAC", [other]) is False
+
+    def test_a_device_name_cannot_also_be_a_host_secret(self) -> None:
+        with pytest.raises(ValueError, match="already instance identity"):
+            PlatformDescriptor(
+                id="x", display_name="X", short_name="X", device_env=("X_MAC",), host_secret_env=("X_MAC",),
+            )
+
+
 class TestTheQqDeclarationMatchesTheHook:
     @pytest.mark.parametrize("idx", [0, 1])
     def test_every_line_the_hook_writes_is_declared(self, idx: int) -> None:
@@ -106,6 +136,12 @@ class TestTheQqDeclarationMatchesTheHook:
         written = {line.split("=", 1)[0] for line in qq_provisioning.instance_env(1, ports)}
 
         assert set(QQ_NAPCAT.instance_env) == written
+
+    def test_the_root_side_reads_exactly_the_declared_device_names(self) -> None:
+        # 脚本多读一个没声明的键，它就会被当成共享配置抄给组里别的实例。
+        read = set(re.findall(r"env_opt ([A-Z0-9_]+)", PROVISION.read_text(encoding="utf-8")))
+
+        assert read == set(QQ_NAPCAT.device_env)
 
     def test_the_root_instance_writes_a_subset(self) -> None:
         # 序号 0 的 NapCat 跑 --network host，没有反向连接令牌那一行。
@@ -137,6 +173,11 @@ class TestWhatCountsAsInstanceIdentity:
     ])
     def test_what_the_qq_hook_writes_never_travels(self, name: str) -> None:
         assert is_instance_env(name) is True
+
+    @pytest.mark.parametrize("name", ["NAPCAT_HOSTNAME", "NAPCAT_MAC_ADDRESS"])
+    def test_the_napcat_device_never_travels(self, name: str) -> None:
+        assert is_instance_env(name) is True
+        assert is_shareable_env(name) is False
 
     @pytest.mark.parametrize("name", [
         "ONEBOT_STATE_FILE", "CLONOTH_LOG_PATH", "SKILLS_DIR", "DATA_ROOT", "EXTRA_ROOTS",

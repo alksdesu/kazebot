@@ -122,6 +122,7 @@ pip install nonebot2 nonebot-adapter-onebot httpx
    docker run -d \
      --name napcat \
      --hostname desktop-ab12cd \
+     --mac-address 0a:1b:2c:3d:4e:5f \
      --restart always \
      -e NAPCAT_UID=0 \
      -e NAPCAT_GID=0 \
@@ -132,7 +133,7 @@ pip install nonebot2 nonebot-adapter-onebot httpx
      kazebot/napcat:current
    ```
 
-   关键点：容器内路径必须仍是 `/opt/Clonoth/data/attachments`，不能改挂到 `/app/...`；因为 Clonoth 传给 NapCat 的 `file` 就是宿主机上的绝对路径。创建容器时指定该挂载后，后续普通 `docker restart napcat` 会保留挂载。`--hostname` 是 QQ 上报的设备名，随机容器 ID 一眼就是容器，给一个像普通主机的名字并在重建容器时沿用。
+   关键点：容器内路径必须仍是 `/opt/Clonoth/data/attachments`，不能改挂到 `/app/...`；因为 Clonoth 传给 NapCat 的 `file` 就是宿主机上的绝对路径。创建容器时指定该挂载后，后续普通 `docker restart napcat` 会保留挂载。`--hostname` 是 QQ 上报的设备名，随机容器 ID 一眼就是容器，给一个像普通主机的名字并在重建容器时沿用。`--mac-address` 同理：docker 28 起 bridge 网络的容器不指定 MAC 就每次启动随机换一个，QQ 会当成换了台设备；自己挑一个首字节为偶数的地址，重建容器时沿用（用 `--network host` 的话不用指定，容器用的就是宿主网卡）。
 4. 确认连接建立后 NoneBot2 能收到消息事件。
 
 ### 2. 配置 NoneBot2 项目

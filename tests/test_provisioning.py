@@ -1217,7 +1217,7 @@ class TestSelfBuiltImage:
         context = tmp_path / "ctx"
         done = self._build(
             "--qq", str(qq_tree), "--shell", str(self._shell_zip(tmp_path)),
-            "--machine-id", "8e1509f19f844df08b0c4497e27dcc37", "--context-only", str(context),
+            "--machine-id", "0f1e2d3c4b5a69788796a5b4c3d2e1f0", "--context-only", str(context),
         )
         assert done.returncode == 0, done.stderr
         assert (context / "Dockerfile").read_bytes() == (IMAGE_DIR / "Dockerfile").read_bytes()
@@ -1229,7 +1229,7 @@ class TestSelfBuiltImage:
         assert not (context / "qq" / "opt" / "QQ" / "._junk").exists()
         args = dict(l.split("=", 1) for l in (context / "build.args").read_text(encoding="utf-8").splitlines())
         assert args == {
-            "MACHINE_ID": "8e1509f19f844df08b0c4497e27dcc37", "TAG": "kazebot/napcat:4.18.42-qq3.2.34",
+            "MACHINE_ID": "0f1e2d3c4b5a69788796a5b4c3d2e1f0", "TAG": "kazebot/napcat:4.18.42-qq3.2.34",
             "ALIAS": _image_tag(), "QQ_VERSION": "3.2.34-53644", "NAPCAT_VERSION": "4.18.42",
         }
         assert '-t "$TAG" -t "$NAPCAT_IMAGE"' in _script_code(BUILD_IMAGE)

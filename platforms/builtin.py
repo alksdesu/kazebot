@@ -128,6 +128,8 @@ QQ_NAPCAT = PlatformDescriptor(
         "NAPCAT_WEBUI_TOKEN",
         "ONEBOT_ACCESS_TOKEN",
     ),
+    # deploy/provision_instance.sh 起 NapCat 容器时读的这两项，QQ 靠它们认出是同一台设备。
+    device_env=("NAPCAT_HOSTNAME", "NAPCAT_MAC_ADDRESS"),
     # NoneBot 宿主，注册 OneBot V11 适配器后加载 adapters.onebot。
     entrypoints=("bot.py",),
 )

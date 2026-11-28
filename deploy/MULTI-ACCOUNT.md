@@ -132,6 +132,7 @@ journalctl -u kazebot-host-cleanup -n 100 --no-pager
 - **序号 0 的 NapCat 容器不要重建。** 现有容器跑 `--network host`，第二个 host 容器会抢 6099 以及 QQ NT 自己占的 4001/4301。新实例一律用 bridge 网络加 `-p 127.0.0.1:<端口>:6099`。
 - bridge 网络下 NoneBot 不能只监听 `127.0.0.1`，且必须配 `ONEBOT_ACCESS_TOKEN` —— 这两条 QQ 的 `instance_env` 会按序号自动写进 `.env`。
 - **附件目录必须挂成同一个绝对路径**（NapCat 靠路径发图），所以每个实例挂自己那份 `data/attachments`。
+- **实例容器的 MAC 是固定的。** docker 28 起 bridge 网络的容器不指定 MAC 就每次启动随机换一个，QQ 会当成换了台设备，重启后常常得重新扫码。建实例时按宿主 machine-id 和实例名派生一个（实例 `.env` 的 `NAPCAT_MAC_ADDRESS` 可指定，搬机器时把原值填上）。这之前建的实例，趁 QQ 登录正常时跑一次 `sudo /usr/local/lib/kazebot/provision_instance.sh pin-mac <实例名>`：它按容器此刻的 MAC、设备名和镜像原样重建，并把这两项记进 `.env`；新容器 90 秒内没起来就自动换回旧的。旧容器改名留着，确认登录正常后自己 `docker rm`。
 - 几个实例共用一个域名，靠 `CLONOTH_URL_PREFIX` 分流。cloudflared 那条 path 规则由建实例脚本自动加，**它会先备份再 `ingress validate`，不过就回滚** —— 同一条 tunnel 上还挂着别的站点。没装 cloudflared 的机器跳过这一步。
 - 前端 `dist` 只有一份，build 一次即可。
 

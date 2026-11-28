@@ -309,6 +309,8 @@ class PlatformDescriptor:
     instance_ports: tuple[InstancePort, ...] = ()
     # 建实例时 instance_env 钩子写进 .env 的变量名。端口、监听地址、连接令牌都是实例身份，共享组里不能跟着配置走。
     instance_env: tuple[str, ...] = ()
+    # root 侧建协议端容器时从实例 .env 读的设备身份（主机名、MAC 这类）。每个实例是一台设备，共享组里不能跟着走。
+    device_env: tuple[str, ...] = ()
     # 平台进程的入口脚本（相对工作区）。和 engine/** 一样是重启即执行的代码，policy 默认要审批才能改。
     entrypoints: tuple[str, ...] = ()
 
@@ -338,6 +340,11 @@ class PlatformDescriptor:
         bad_env = [name for name in self.instance_env if not _ENV_NAME.match(name)]
         if bad_env:
             raise ValueError(f"platform {self.id!r} instance env names must be UPPER_SNAKE_CASE: {bad_env}")
+        if isinstance(self.device_env, str):
+            raise ValueError(f"platform {self.id!r} device_env must list env names, not be a single string")
+        bad_device = [name for name in self.device_env if not _ENV_NAME.match(name)]
+        if bad_device:
+            raise ValueError(f"platform {self.id!r} device env names must be UPPER_SNAKE_CASE: {bad_device}")
         for kind, patterns in (
             ("secret_files", self.secret_files),
             ("owned_files", self.owned_files),
@@ -358,7 +365,7 @@ class PlatformDescriptor:
         object.__setattr__(self, "hooks", MappingProxyType(dict(self.hooks)))
         for name in (
             "secrets", "host_secret_env", "secret_files", "owned_files", "private_files",
-            "instance_ports", "instance_env", "entrypoints",
+            "instance_ports", "instance_env", "device_env", "entrypoints",
         ):
             object.__setattr__(self, name, tuple(getattr(self, name)))
 
@@ -407,8 +414,8 @@ class PlatformDescriptor:
         return frozenset(names)
 
     def identity_env_names(self) -> frozenset[str]:
-        """这个平台声明成实例身份的环境变量：instance_env、密钥和它自动文件的位置，挪配置、资料和状态文件用的那几个。"""
-        names = set(self.instance_env)
+        """这个平台声明成实例身份的环境变量：instance_env、device_env、密钥和它自动文件的位置，挪配置、资料和状态文件用的那几个。"""
+        names = {*self.instance_env, *self.device_env}
         names.update(secret.env for secret in self.secrets if secret.env)
         names.update(secret.file_env for secret in self.secrets if secret.file_env)
         names.update(env for env in (self.config_env, self.profiles_env) if env)

@@ -13,6 +13,9 @@ PY=/usr/bin/python3
 CF_EDIT=/usr/local/lib/kazebot/cloudflared_ingress.py
 CF_CONF=/etc/cloudflared/config.yml
 OWNER=kazebot
+MACHINE_ID=/etc/machine-id
+# 建容器时用的 MAC 记在这个标签上：docker inspect 只给得出当前 MAC，分不清是固定的还是这次启动随机的。
+MAC_LABEL=kazebot.napcat.mac
 
 ACTION="${1:-}"
 INSTANCE="${2:-}"
@@ -20,7 +23,7 @@ INSTANCE="${2:-}"
 [[ "$INSTANCE" =~ ^([a-z][a-z0-9_]{1,31}|[1-9][0-9]{4,10})$ ]] || { echo "实例名不合法" >&2; exit 2; }
 # 数据根下的共享表情包库和共享配置组，实例叫这两个名字工作区就是它们。
 case "$INSTANCE" in stickers|shared) echo "实例名不合法" >&2; exit 2 ;; esac
-[[ "$ACTION" == "create" || "$ACTION" == "remove" ]] || { echo "action 不合法" >&2; exit 2; }
+[[ "$ACTION" == "create" || "$ACTION" == "remove" || "$ACTION" == "pin-mac" ]] || { echo "action 不合法" >&2; exit 2; }
 
 WS="$DATA_ROOT/$INSTANCE"
 NC_HOME="/opt/napcat-$INSTANCE"
@@ -55,6 +58,93 @@ env_get() {
   printf '%s' "$value"
 }
 
+env_opt() {
+  local key="$1" want="$2" value
+  value="$(sed -n "s/^${key}=//p" "$WS/.env" | head -1 | tr -d '\r' | tr -d '"')"
+  [ -z "$value" ] || [[ "$value" =~ $want ]] || fail "$WS/.env 里 $key 的值不合形状"
+  printf '%s' "$value"
+}
+
+# 原地改写：换成临时文件再 rename 会把属主变成 root，supervisor 就读不到自己的 .env 了。
+# 值走环境变量不走 argv：令牌也从这里写，而 /proc/*/cmdline 同机谁都能读。
+env_set() { # env_set <键> <值>
+  ENV_SET_VALUE="$2" "$PY" - "$WS/.env" "$1" <<'PY'
+import os, pathlib, sys
+env, key, value = pathlib.Path(sys.argv[1]), sys.argv[2], os.environ["ENV_SET_VALUE"]
+lines = env.read_text(encoding="utf-8").splitlines()
+out = [f"{key}={value}" if l.startswith(f"{key}=") else l for l in lines]
+if not any(l.startswith(f"{key}=") for l in out):
+    out.append(f"{key}={value}")
+with env.open("w", encoding="utf-8") as fh:
+    fh.write("\n".join(out) + "\n")
+PY
+}
+
+napcat_webui_port() {
+  local port
+  port="$(sed -n 's|^NAPCAT_WEBUI_URL=http://127\.0\.0\.1:||p' "$WS/.env" | head -1 | tr -d '\r')"
+  [[ "$port" =~ ^[0-9]{4,5}$ ]] || fail "NAPCAT_WEBUI_URL 不合形状"
+  printf '%s' "$port"
+}
+
+# QQ 把容器 hostname 当设备名上报；默认的随机容器 ID 一眼就是容器，按实例派生一个像主机名的值，
+# 重建容器也不变。要指定的话写 .env 的 NAPCAT_HOSTNAME。
+napcat_hostname() {
+  local name
+  name="$(env_opt NAPCAT_HOSTNAME '^[a-z0-9][a-z0-9-]{0,62}$')"
+  [ -n "$name" ] || name="desktop-$(printf '%s' "$INSTANCE" | sha256sum | cut -c1-6)"
+  printf '%s' "$name"
+}
+
+# docker 28 起 bridge 网络的容器不指定 MAC 就每次启动随机换一个，QQ 会当成换了台设备。
+# 按宿主 machine-id 和实例名派生成本地管理的单播地址；要指定写 .env 的 NAPCAT_MAC_ADDRESS。
+napcat_mac() {
+  local mac digest
+  mac="$(env_opt NAPCAT_MAC_ADDRESS '^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$' | tr 'A-F' 'a-f')"
+  if [ -z "$mac" ]; then
+    digest="$(printf '%s\n%s' "$(cat "$MACHINE_ID" 2>/dev/null || true)" "$INSTANCE" | sha256sum | cut -c1-12)"
+    mac="$(printf '%02x' $(( (16#${digest:0:2} & 16#fe) | 16#02 )))$(printf '%s' "${digest:2}" | sed 's/../:&/g')"
+  fi
+  # 首字节最低位是组播位，配到网卡上容器就收不到发给自己的包了。
+  (( (16#${mac:0:2} & 1) == 0 )) || fail "$WS/.env 里 NAPCAT_MAC_ADDRESS 是组播地址，首字节要是偶数"
+  [ "$mac" != "00:00:00:00:00:00" ] || fail "$WS/.env 里 NAPCAT_MAC_ADDRESS 不能全是 0"
+  printf '%s' "$mac"
+}
+
+container_mac() {
+  docker inspect --format '{{range .NetworkSettings.Networks}}{{.MacAddress}}{{end}}' "napcat-$INSTANCE"
+}
+
+# 空的就是固定 MAC 之前建的容器。
+pinned_mac() {
+  docker inspect --format "{{index .Config.Labels \"$MAC_LABEL\"}}" "napcat-$INSTANCE" 2>/dev/null || true
+}
+
+# 序号 0 那个跑 --network host，第二个 host 容器会抢 6099 和 QQ NT 占的 4001/4301。
+napcat_run() { # napcat_run <镜像> <hostname> <mac> <WebUI 端口>
+  docker run -d --name "napcat-$INSTANCE" --restart always \
+    --hostname "$2" \
+    --mac-address "$3" \
+    --label "$MAC_LABEL=$3" \
+    -p "127.0.0.1:$4:6099" \
+    --add-host "host.docker.internal:host-gateway" \
+    -e NAPCAT_UID=0 -e NAPCAT_GID=0 -e TZ=Asia/Shanghai \
+    -v "$NC_HOME/config:/app/napcat/config" \
+    -v "$NC_HOME/qq:/app/.config/QQ" \
+    -v "$WS/data/attachments:$WS/data/attachments" \
+    "$1" >/dev/null
+}
+
+# 只回成败不调 fail：重建失败时还要换回旧容器。
+napcat_up() { # napcat_up <mac> <WebUI 端口>
+  local waited=0
+  until curl --noproxy '*' -s -o /dev/null --max-time 2 "http://127.0.0.1:$2/"; do
+    [ "$waited" -ge 90 ] && return 1
+    sleep 3; waited=$((waited + 3))
+  done
+  [ "$(container_mac)" = "$1" ]
+}
+
 # ---------- create ----------
 
 do_create() {
@@ -71,8 +161,7 @@ do_create() {
   local sup_port bot_port napcat_port access_token image
   sup_port="$(env_get CLONOTH_PORT '^[0-9]{4,5}$')"
   bot_port="$(env_get PORT '^[0-9]{4,5}$')"
-  napcat_port="$(sed -n 's|^NAPCAT_WEBUI_URL=http://127\.0\.0\.1:||p' "$WS/.env" | head -1 | tr -d '\r')"
-  [[ "$napcat_port" =~ ^[0-9]{4,5}$ ]] || fail "NAPCAT_WEBUI_URL 不合形状"
+  napcat_port="$(napcat_webui_port)"
   access_token="$(env_get ONEBOT_ACCESS_TOKEN '^[0-9a-f]{16,64}$')"
 
   say "实例 $INSTANCE：supervisor $sup_port / bot $bot_port / napcat $napcat_port"
@@ -87,8 +176,13 @@ do_create() {
 
   if docker inspect "napcat-$INSTANCE" >/dev/null 2>&1; then
     say "容器 napcat-$INSTANCE 已存在，跳过创建"
+    [ -n "$(pinned_mac)" ] \
+      || say "它建于固定 MAC 之前，每次启动 QQ 都当成新设备；登录正常时跑一次 $0 pin-mac $INSTANCE 固定下来"
   else
-    say "拉起容器 napcat-$INSTANCE（$image）"
+    local device_name mac
+    device_name="$(napcat_hostname)"
+    mac="$(napcat_mac)"
+    say "拉起容器 napcat-$INSTANCE（$image，设备名 $device_name，MAC $mac）"
     mkdir -p "$NC_HOME/config" "$NC_HOME/qq"
     # 反向 WS 的模板：新实例登录后 NapCat 从 onebot11.json 派生自己那份。
     "$PY" - "$NC_HOME/config/onebot11.json" "$bot_port" "$access_token" <<'PY'
@@ -109,24 +203,7 @@ json.dump({
     "musicSignUrl": "", "enableLocalFile2Url": False, "parseMultMsg": True,
 }, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 PY
-    # QQ 把容器 hostname 当设备名上报；默认的随机容器 ID 一眼就是容器，按实例派生一个像主机名的值，
-    # 重建容器也不变。要指定的话写 .env 的 NAPCAT_HOSTNAME。
-    napcat_hostname="$(sed -n 's/^NAPCAT_HOSTNAME=//p' "$WS/.env" | head -1 | tr -d '\r"')"
-    if [ -n "$napcat_hostname" ]; then
-      [[ "$napcat_hostname" =~ ^[a-z][a-z0-9-]{0,62}$ ]] || fail "$WS/.env 里 NAPCAT_HOSTNAME 的值不合形状"
-    else
-      napcat_hostname="desktop-$(printf '%s' "$INSTANCE" | sha256sum | cut -c1-6)"
-    fi
-    # 序号 0 那个跑 --network host，第二个 host 容器会抢 6099 和 QQ NT 占的 4001/4301。
-    docker run -d --name "napcat-$INSTANCE" --restart always \
-      --hostname "$napcat_hostname" \
-      -p "127.0.0.1:$napcat_port:6099" \
-      --add-host "host.docker.internal:host-gateway" \
-      -e NAPCAT_UID=0 -e NAPCAT_GID=0 -e TZ=Asia/Shanghai \
-      -v "$NC_HOME/config:/app/napcat/config" \
-      -v "$NC_HOME/qq:/app/.config/QQ" \
-      -v "$WS/data/attachments:$WS/data/attachments" \
-      "$image" >/dev/null
+    napcat_run "$image" "$device_name" "$mac" "$napcat_port"
   fi
 
   say "等 WebUI 生成 token…"
@@ -136,18 +213,10 @@ PY
     sleep 2; waited=$((waited + 2))
   done
 
-  # 原地改写：换成临时文件再 rename 会把属主变成 root，supervisor 就读不到自己的 .env 了。
-  "$PY" - "$NC_HOME/config/webui.json" "$WS/.env" <<'PY'
-import json, pathlib, sys
-token = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["token"]
-env = pathlib.Path(sys.argv[2])
-lines = env.read_text(encoding="utf-8").splitlines()
-out = [f"NAPCAT_WEBUI_TOKEN={token}" if l.startswith("NAPCAT_WEBUI_TOKEN=") else l for l in lines]
-if not any(l.startswith("NAPCAT_WEBUI_TOKEN=") for l in out):
-    out.append(f"NAPCAT_WEBUI_TOKEN={token}")
-with env.open("w", encoding="utf-8") as fh:
-    fh.write("\n".join(out) + "\n")
-PY
+  local webui_token
+  webui_token="$("$PY" -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["token"])' \
+    "$NC_HOME/config/webui.json")"
+  env_set NAPCAT_WEBUI_TOKEN "$webui_token"
   say "WebUI token 已回填 .env"
 
   say "装 systemd 单元"
@@ -245,8 +314,58 @@ PY
   printf 'DONE ok\n' >>"$LOG"
 }
 
+# ---------- pin-mac ----------
+
+# 固定 MAC 之前建的容器：按它此刻的 MAC、设备名和镜像原样重建，QQ 看到的还是同一台设备。
+# 只由 root 手动跑（provision_instance.sh pin-mac <实例名>）：重建要有人盯着 QQ 登录，控制台不发起。
+do_pin_mac() {
+  [ -f "$WS/.env" ] || fail "$WS/.env 不存在"
+  docker inspect "napcat-$INSTANCE" >/dev/null 2>&1 || fail "没有容器 napcat-$INSTANCE"
+  # 停着的容器没有 MAC，读不出 QQ 认的是哪一个。
+  [ "$(docker inspect --format '{{.State.Running}}' "napcat-$INSTANCE")" = true ] \
+    || fail "容器 napcat-$INSTANCE 没在跑，先 docker start 并确认 QQ 登录正常再固定"
+
+  local mac device_name image restart napcat_port backup
+  mac="$(container_mac)"
+  [[ "$mac" =~ ^[0-9a-f]{2}(:[0-9a-f]{2}){5}$ ]] \
+    || fail "读不出 napcat-$INSTANCE 唯一的那个 MAC（读到「$mac」）；host 网络的容器用宿主网卡，不用固定"
+  if [ "$(pinned_mac)" = "$mac" ]; then
+    say "napcat-$INSTANCE 的 MAC 已经固定为 $mac"
+    printf 'DONE ok\n' >>"$LOG"
+    return 0
+  fi
+  device_name="$(docker inspect --format '{{.Config.Hostname}}' "napcat-$INSTANCE")"
+  [[ "$device_name" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || fail "容器的主机名「$device_name」不合形状"
+  # 镜像按 ID 取：别名可能已经指到后来构建的版本上了。
+  image="$(docker inspect --format '{{.Image}}' "napcat-$INSTANCE")"
+  restart="$(docker inspect --format '{{.HostConfig.RestartPolicy.Name}}' "napcat-$INSTANCE")"
+  napcat_port="$(napcat_webui_port)"
+  backup="napcat-$INSTANCE.unpinned-$(date +%Y%m%d-%H%M%S)"
+
+  say "按现有身份重建 napcat-$INSTANCE：设备名 $device_name / MAC $mac / 镜像 ${image:7:12}"
+  # 旧容器先关掉自启再停：留着 always 的话 docker 一重启它就跟新容器抢端口。
+  docker update --restart no "napcat-$INSTANCE" >/dev/null
+  docker stop "napcat-$INSTANCE" >/dev/null
+  docker rename "napcat-$INSTANCE" "$backup"
+  if napcat_run "$image" "$device_name" "$mac" "$napcat_port" && napcat_up "$mac" "$napcat_port"; then
+    env_set NAPCAT_HOSTNAME "$device_name"
+    env_set NAPCAT_MAC_ADDRESS "$mac"
+    say "已固定，设备名和 MAC 记进了 .env。旧容器留作 $backup（已停、不自启），确认 QQ 登录正常后 docker rm $backup"
+    printf 'DONE ok\n' >>"$LOG"
+    return 0
+  fi
+
+  say "新容器没起来，换回原来的"
+  docker rm -f "napcat-$INSTANCE" >/dev/null 2>&1 || true
+  docker rename "$backup" "napcat-$INSTANCE"
+  docker update --restart "${restart:-always}" "napcat-$INSTANCE" >/dev/null
+  docker start "napcat-$INSTANCE" >/dev/null
+  fail "重建失败，已换回原容器（它的 MAC 这次启动又随机换了）；docker logs napcat-$INSTANCE 看看"
+}
+
 touch "$LOG"
 case "$ACTION" in
   create) do_create ;;
   remove) do_remove ;;
+  pin-mac) do_pin_mac ;;
 esac

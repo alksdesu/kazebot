@@ -4,7 +4,9 @@
 """
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -331,6 +333,250 @@ class TestTheScriptHelpersRun:
 
         assert done.returncode == 0, done.stderr
         assert "edit.py remove --config" in log.read_text(encoding="utf-8")
+
+
+_DEVICE_HELPERS = (
+    "env_opt", "env_set", "napcat_webui_port", "napcat_hostname", "napcat_mac",
+    "container_mac", "pinned_mac", "napcat_run", "napcat_up", "do_pin_mac",
+)
+_MACHINE_ID = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+_IMAGE_ID = "sha256:" + "ab" * 32
+_RUNNING_MAC = "0e:4d:22:6f:91:a3"
+
+# 记下每次调用，按场景回答 inspect；run 成不成、WebUI 应不应答由变量决定。
+_FAKE_DOCKER = r"""
+docker() {
+  printf '%s\n' "$*" >>"$CALLS"
+  case "$1" in
+    inspect)
+      [ "$EXISTS" = 1 ] || return 1
+      [ "$2" = --format ] || return 0
+      case "$3" in
+        *State.Running*) printf '%s\n' "$RUNNING" ;;
+        *MacAddress*) printf '%s\n' "$CURRENT_MAC" ;;
+        *Labels*) printf '%s\n' "$LABEL" ;;
+        *Config.Hostname*) printf '%s\n' desktop-ab12cd ;;
+        *RestartPolicy*) printf '%s\n' unless-stopped ;;
+        *) printf '%s\n' "$IMAGE_ID" ;;
+      esac ;;
+    run) [ "$RUN_OK" = 1 ] ;;
+  esac
+}
+curl() { [ "$WEBUI_OK" = 1 ]; }
+sleep() { :; }
+"""
+
+
+def _with_device_helpers(
+    root: Path, env_text: str, body: str, *, instance: str = "koki", machine_id: str | None = _MACHINE_ID,
+) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+    """建一个工作区，把脚本里设备身份那几个函数接上，在它上面跑 body。"""
+    root.mkdir(parents=True, exist_ok=True)
+    ws = root / "ws"
+    ws.mkdir()
+    (ws / ".env").write_text(env_text, encoding="utf-8")
+    machine = root / "machine-id"
+    if machine_id is not None:
+        machine.write_text(machine_id + "\n", encoding="utf-8")
+    label = next(line for line in SCRIPT.read_text(encoding="utf-8").splitlines() if line.startswith("MAC_LABEL="))
+    prelude = (
+        f"WS='{ws.as_posix()}'\nINSTANCE={instance}\nNC_HOME='{(root / 'napcat').as_posix()}'\n"
+        f"PY='{Path(sys.executable).as_posix()}'\nMACHINE_ID='{machine.as_posix()}'\n{label}\n"
+        + "".join(_function(SCRIPT, name) for name in _DEVICE_HELPERS)
+    )
+    done, log = _bash_with_script_helpers(root, prelude + body)
+    return done, log, ws / ".env"
+
+
+def _done_line(log: Path) -> str:
+    return log.read_text(encoding="utf-8").splitlines()[-1]
+
+
+@needs_bash
+class TestTheContainerKeepsOneDevice:
+    """bridge 网络的容器不指定 MAC 就每次启动随机换一个，QQ 当成换了台设备，登录态跟着丢。"""
+
+    def _mac(self, root: Path, env_text: str = "", **kwargs: Any) -> tuple[subprocess.CompletedProcess[str], Path]:
+        done, log, _ = _with_device_helpers(root, env_text, 'value="$(napcat_mac)"\nprintf "%s" "$value"\n', **kwargs)
+        return done, log
+
+    def test_the_derived_mac_is_a_locally_administered_unicast_address(self, tmp_path: Path) -> None:
+        done, _ = self._mac(tmp_path)
+
+        assert done.returncode == 0, done.stderr
+        assert re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", done.stdout)
+        first = int(done.stdout[:2], 16)
+        assert first & 0b10 and not first & 0b01
+
+    def test_the_same_host_and_instance_always_get_the_same_mac(self, tmp_path: Path) -> None:
+        once, _ = self._mac(tmp_path / "a")
+        again, _ = self._mac(tmp_path / "b")
+
+        assert once.stdout == again.stdout
+
+    def test_another_instance_or_another_host_gets_another_mac(self, tmp_path: Path) -> None:
+        base, _ = self._mac(tmp_path / "a")
+        other_instance, _ = self._mac(tmp_path / "b", instance="mika")
+        other_host, _ = self._mac(tmp_path / "c", machine_id="1" * 32)
+
+        assert len({base.stdout, other_instance.stdout, other_host.stdout}) == 3
+
+    def test_a_host_without_a_machine_id_still_gets_a_stable_mac(self, tmp_path: Path) -> None:
+        once, _ = self._mac(tmp_path / "a", machine_id=None)
+        again, _ = self._mac(tmp_path / "b", machine_id=None)
+
+        assert once.returncode == 0, once.stderr
+        assert once.stdout == again.stdout
+
+    def test_a_mac_from_the_env_wins_and_is_lowercased(self, tmp_path: Path) -> None:
+        done, _ = self._mac(tmp_path, 'NAPCAT_MAC_ADDRESS="0A:1B:2C:3D:4E:5F"\n')
+
+        assert done.stdout == "0a:1b:2c:3d:4e:5f"
+
+    @pytest.mark.parametrize("value, reason", [
+        ("01:1b:2c:3d:4e:5f", "组播"),
+        ("00:00:00:00:00:00", "全是 0"),
+        ("0a:1b:2c:3d:4e", "不合形状"),
+        ("0a-1b-2c-3d-4e-5f", "不合形状"),
+    ])
+    def test_a_mac_the_container_could_not_use_is_refused(self, tmp_path: Path, value: str, reason: str) -> None:
+        done, log = self._mac(tmp_path, f"NAPCAT_MAC_ADDRESS={value}\n")
+
+        assert done.returncode != 0
+        assert _done_line(log).startswith("DONE fail: ") and "NAPCAT_MAC_ADDRESS" in _done_line(log)
+        assert reason in _done_line(log)
+
+    def test_the_default_device_name_is_derived_from_the_instance(self, tmp_path: Path) -> None:
+        done, _, _ = _with_device_helpers(tmp_path, "", 'value="$(napcat_hostname)"\nprintf "%s" "$value"\n')
+
+        assert done.stdout == "desktop-" + hashlib.sha256(b"koki").hexdigest()[:6]
+
+    @pytest.mark.parametrize("value, ok", [("4f2a9c1d7e0b", True), ("desktop-ab12cd", True), ("Desktop", False), ("my_host", False)])
+    def test_a_device_name_from_the_env_must_look_like_a_hostname(self, tmp_path: Path, value: str, ok: bool) -> None:
+        # 早先的容器拿容器 ID 当主机名，固定它的时候也得原样记得下来。
+        done, log, _ = _with_device_helpers(tmp_path, f"NAPCAT_HOSTNAME={value}\n", 'value="$(napcat_hostname)"\nprintf "%s" "$value"\n')
+
+        assert (done.returncode == 0) is ok
+        assert done.stdout == value if ok else _done_line(log).startswith("DONE fail: ")
+
+    def test_the_env_is_edited_in_place(self, tmp_path: Path) -> None:
+        # 换成临时文件再 rename 会把属主变成 root，supervisor 就读不到自己的 .env 了。
+        root = tmp_path / "r"
+        root.mkdir()
+        body = 'ls -i "$WS/.env" >"$WS/../before"\nenv_set NAPCAT_MAC_ADDRESS 0a:1b:2c:3d:4e:5f\nenv_set NEW_KEY \'a $b "c"\'\n'
+        done, _, env = _with_device_helpers(root, "KEEP=1\nNAPCAT_MAC_ADDRESS=\n", body)
+
+        assert done.returncode == 0, done.stderr
+        assert env.read_text(encoding="utf-8") == 'KEEP=1\nNAPCAT_MAC_ADDRESS=0a:1b:2c:3d:4e:5f\nNEW_KEY=a $b "c"\n'
+        assert (root / "before").read_text(encoding="utf-8").split()[0] == str(env.stat().st_ino)
+
+
+@needs_bash
+class TestPinningAnOlderContainer:
+    """固定 MAC 之前建的容器：按它此刻的身份原样重建，起不来就换回旧的。"""
+
+    _ENV = "NAPCAT_WEBUI_URL=http://127.0.0.1:6199\nKEEP=1\n"
+
+    def _pin(self, tmp_path: Path, **state: str) -> tuple[subprocess.CompletedProcess[str], Path, Path, list[str]]:
+        calls = tmp_path / "calls"
+        values = {
+            "EXISTS": "1", "RUNNING": "true", "CURRENT_MAC": _RUNNING_MAC, "LABEL": "",
+            "RUN_OK": "1", "WEBUI_OK": "1", "IMAGE_ID": _IMAGE_ID, **state,
+        }
+        assignments = "".join(f"{key}='{value}'\n" for key, value in values.items())
+        body = f"CALLS='{calls.as_posix()}'\n{assignments}{_FAKE_DOCKER}do_pin_mac\n"
+        done, log, env = _with_device_helpers(tmp_path, self._ENV, body)
+        lines = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+        return done, log, env, lines
+
+    @staticmethod
+    def _index(calls: list[str], prefix: str) -> int:
+        return next(i for i, call in enumerate(calls) if call.startswith(prefix))
+
+    def test_the_container_is_rebuilt_with_the_mac_qq_already_knows(self, tmp_path: Path) -> None:
+        done, log, env, calls = self._pin(tmp_path)
+
+        assert done.returncode == 0, done.stderr
+        assert _done_line(log) == "DONE ok"
+        run = calls[self._index(calls, "run ")]
+        for part in (
+            "--name napcat-koki", "--restart always", "--hostname desktop-ab12cd",
+            f"--mac-address {_RUNNING_MAC}", f"--label kazebot.napcat.mac={_RUNNING_MAC}", "-p 127.0.0.1:6199:6099",
+        ):
+            assert part in run
+        # 镜像按 ID 取，别名可能已经指到后来构建的版本上了。
+        assert run.endswith(_IMAGE_ID)
+        text = env.read_text(encoding="utf-8")
+        assert "KEEP=1\n" in text
+        assert "NAPCAT_HOSTNAME=desktop-ab12cd\n" in text and f"NAPCAT_MAC_ADDRESS={_RUNNING_MAC}\n" in text
+
+    def test_the_old_container_is_kept_and_cannot_come_back_by_itself(self, tmp_path: Path) -> None:
+        _, _, _, calls = self._pin(tmp_path)
+
+        no_restart = self._index(calls, "update --restart no napcat-koki")
+        stop = self._index(calls, "stop napcat-koki")
+        rename = self._index(calls, "rename napcat-koki napcat-koki.unpinned-")
+        assert no_restart < stop < rename < self._index(calls, "run ")
+        assert not any(call.startswith("rm") for call in calls)
+
+    def test_a_container_already_pinned_is_left_alone(self, tmp_path: Path) -> None:
+        done, log, env, calls = self._pin(tmp_path, LABEL=_RUNNING_MAC)
+
+        assert done.returncode == 0, done.stderr
+        assert _done_line(log) == "DONE ok"
+        assert not any(call.startswith(("stop", "run", "rename", "update")) for call in calls)
+        assert env.read_text(encoding="utf-8") == self._ENV
+
+    @pytest.mark.parametrize("state", [{"RUN_OK": "0"}, {"WEBUI_OK": "0"}], ids=["run fails", "webui never answers"])
+    def test_a_replacement_that_does_not_come_up_is_rolled_back(self, tmp_path: Path, state: dict[str, str]) -> None:
+        done, log, env, calls = self._pin(tmp_path, **state)
+
+        assert done.returncode != 0
+        assert _done_line(log).startswith("DONE fail: ") and "换回原容器" in _done_line(log)
+        backup = calls[self._index(calls, "rename napcat-koki ")].split()[-1]
+        order = [
+            self._index(calls, "run "),
+            self._index(calls, "rm -f napcat-koki"),
+            self._index(calls, f"rename {backup} napcat-koki"),
+            self._index(calls, "update --restart unless-stopped napcat-koki"),
+            self._index(calls, "start napcat-koki"),
+        ]
+        assert order == sorted(order)
+        assert env.read_text(encoding="utf-8") == self._ENV
+
+    @pytest.mark.parametrize("state, reason", [
+        ({"EXISTS": "0"}, "没有容器"),
+        ({"RUNNING": "false"}, "没在跑"),
+        ({"CURRENT_MAC": ""}, "host 网络"),
+    ], ids=["missing", "stopped", "host network"])
+    def test_nothing_is_touched_when_the_current_mac_cannot_be_read(
+        self, tmp_path: Path, state: dict[str, str], reason: str,
+    ) -> None:
+        done, log, env, calls = self._pin(tmp_path, **state)
+
+        assert done.returncode != 0
+        assert reason in _done_line(log)
+        assert not any(call.startswith(("stop", "run", "rename", "update")) for call in calls)
+        assert env.read_text(encoding="utf-8") == self._ENV
+
+
+class TestTheDeviceIsFixedEverywhereAContainerIsMade:
+    def test_a_new_instance_container_gets_a_fixed_mac_and_records_it(self) -> None:
+        run = _function(SCRIPT, "napcat_run")
+
+        assert '--mac-address "$3"' in run and '--label "$MAC_LABEL=$3"' in run
+        assert 'napcat_run "$image" "$device_name" "$mac" "$napcat_port"' in _function(SCRIPT, "do_create")
+
+    def test_pinning_is_never_started_by_a_unit_or_the_console(self) -> None:
+        # 重建容器要人盯着 QQ 登录，不给 kazebot 留触发它的路子。
+        for path in [*SYSTEMD.iterdir(), _ROOT / "deploy" / "polkit" / "49-kazebot-provision.rules"]:
+            assert "pin-mac" not in path.read_text(encoding="utf-8"), path.name
+
+    def test_the_token_is_no_longer_handed_over_on_a_command_line(self) -> None:
+        create = _function(SCRIPT, "do_create")
+
+        assert 'env_set NAPCAT_WEBUI_TOKEN "$webui_token"' in create
+        assert 'ENV_SET_VALUE="$2"' in _function(SCRIPT, "env_set")
 
 
 class TestTheRosterEdit:
