@@ -37,6 +37,7 @@ PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
 ON: dict[str, Any] = {"enable_reply_streaming": True, "enable_working_mark": False}
 _JOURNAL = "/v1/materials/journal/messages"
 _STREAMING_CLOSED = 300309
+_CARD_REJECTED = 300240
 _RECALL_NOT_ALLOWED = 230026
 _UNFINISHED = "（没写完）"
 
@@ -66,6 +67,26 @@ def shown(stage: Stage) -> str:
 
 def streaming(stage: Stage) -> bool:
     return card(stage)["config"]["streaming_mode"]
+
+
+def pictures(stage: Stage) -> list[str]:
+    """卡片上接在正文后面的内容。"""
+    return [item["content"] for item in card(stage)["body"]["elements"][1:]]
+
+
+def attachment(workspace: Path, name: str, content: bytes) -> dict[str, Any]:
+    path = workspace / "data" / "out" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return {"path": f"data/out/{name}"}
+
+
+def drawing(workspace: Path) -> dict[str, Any]:
+    return attachment(workspace, "chart.png", PNG)
+
+
+def report(workspace: Path) -> dict[str, Any]:
+    return attachment(workspace, "report.txt", "报告".encode())
 
 
 async def write(stage: Stage, text: str, *, shows: str | None = None) -> None:
@@ -262,19 +283,64 @@ class TestSettling:
 
         play(tmp_path, scenario, **ON)
 
-    def test_the_reaction_and_the_attachment_still_go_out_beside_the_card(self, tmp_path: Path) -> None:
+    def test_the_reaction_and_the_file_still_go_out_beside_the_card(self, tmp_path: Path) -> None:
         async def scenario(stage: Stage) -> None:
-            chart = tmp_path / "data" / "out" / "chart.png"
-            chart.parent.mkdir(parents=True)
-            chart.write_bytes(PNG)
-            await stage.receive(message_event("图呢", private=True, message_id="om_ask"))
+            await stage.receive(message_event("报告呢", private=True, message_id="om_ask"))
             await write(stage, "给")
 
-            await stage.answer("[REACT:DONE]给你", attachments=[{"path": "data/out/chart.png"}])
+            await stage.answer("[REACT:DONE]给你", attachments=[report(tmp_path)])
 
             assert shown(stage) == "给你"
-            assert [sent.msg_type for sent in stage.platform.posted] == ["interactive", "image"]
+            assert [sent.msg_type for sent in stage.platform.posted] == ["interactive", "file"]
             assert stage.platform.reactions == [("om_ask", "DONE")]
+
+        play(tmp_path, scenario, **ON)
+
+    def test_the_picture_lands_on_the_card_under_the_text(self, tmp_path: Path) -> None:
+        async def scenario(stage: Stage) -> None:
+            await stage.receive(message_event("图呢", private=True))
+            await write(stage, "给")
+
+            await stage.answer("给你", attachments=[drawing(tmp_path)])
+
+            [key] = stage.platform.uploads
+            assert shown(stage) == "给你" and pictures(stage) == [f"![图片]({key})"] and not streaming(stage)
+            assert len(stage.platform.posted) == 1
+
+            await stage.receive(message_event("颜色不对", private=True, parent_id=cards(stage)[0].message_id))
+            assert "[图片: chart.png]" in stage.submitted["text"]
+
+        play(tmp_path, scenario, **ON)
+
+    @pytest.mark.parametrize("trouble", ["upload", "card"])
+    def test_a_picture_the_card_cannot_take_goes_out_after_it(self, tmp_path: Path, trouble: str) -> None:
+        async def scenario(stage: Stage) -> None:
+            await stage.receive(message_event("图呢", private=True))
+            await write(stage, "给")
+            if trouble == "upload":
+                stage.platform.upload_faults.append(HttpFailed("timed out", sent=False))
+            else:
+                # 流式先关不掉，整张换也不收。
+                stage.platform.card_faults.extend([ApiError(_CARD_REJECTED, "card content invalid")] * 2)
+
+            await stage.answer("给你", attachments=[drawing(tmp_path)])
+
+            assert shown(stage) == "给你" and pictures(stage) == [] and not streaming(stage)
+            assert [sent.msg_type for sent in stage.platform.standing] == ["interactive", "image"]
+
+        play(tmp_path, scenario, **ON)
+
+    def test_when_nobody_knows_whether_the_picture_landed_the_card_is_taken_back(self, tmp_path: Path) -> None:
+        async def scenario(stage: Stage) -> None:
+            await stage.receive(message_event("图呢", private=True))
+            await write(stage, "给")
+            stage.platform.card_faults.extend([HttpFailed("no reply from the platform", sent=True)] * 2)
+
+            await stage.answer("给你", attachments=[drawing(tmp_path)])
+
+            assert stage.platform.recalled == [cards(stage)[0].message_id]
+            [sent] = stage.platform.standing
+            assert sent.markdown == "给你" and [part["tag"] for [part] in sent.content["zh_cn"]["content"]] == ["md", "img"]
 
         play(tmp_path, scenario, **ON)
 
@@ -343,10 +409,7 @@ class TestSettling:
 
     def test_a_retried_reply_neither_rewrites_nor_repeats_the_card(self, tmp_path: Path) -> None:
         async def scenario(stage: Stage) -> None:
-            chart = tmp_path / "data" / "out" / "chart.png"
-            chart.parent.mkdir(parents=True)
-            chart.write_bytes(PNG)
-            attachments = [{"path": "data/out/chart.png"}]
+            attachments = [drawing(tmp_path), report(tmp_path)]
             await stage.receive(message_event("图呢", private=True))
             await write(stage, "给")
             stage.platform.faults.append(HttpFailed("connection refused", sent=False))
@@ -358,8 +421,8 @@ class TestSettling:
             await stage.answer("给你", attachments=attachments)
 
             assert [call for call in stage.platform.calls if "/cardkit/" in call["path"]] == changes
-            assert shown(stage) == "给你" and not streaming(stage)
-            assert [sent.msg_type for sent in stage.platform.standing] == ["interactive", "image"]
+            assert shown(stage) == "给你" and len(pictures(stage)) == 1 and not streaming(stage)
+            assert [sent.msg_type for sent in stage.platform.standing] == ["interactive", "file"]
 
         play(tmp_path, scenario, **ON)
 

@@ -135,12 +135,13 @@ describe('the collapsed sections say what is in effect', () => {
   it('sums up what the bot sends', () => {
     seed({
       message_limit: 4000, max_reply_parts: 8, enable_reactions: false, enable_working_mark: true,
-      enable_task_card: false, enable_reply_charts: true, enable_image_grid: false,
+      enable_task_card: false, enable_reply_charts: true, enable_text_with_images: false,
+      enable_image_grid: false,
     });
     render(<Summary section="output" />);
 
     expect(screen.getByText(
-      '单条 ≤ 4000 字 · 一次最多 8 条 · 写完再发 · 任务卡关 · 图表开 · 拼图关 · 表态关 · 处理中提示开',
+      '单条 ≤ 4000 字 · 一次最多 8 条 · 写完再发 · 任务卡关 · 图表开 · 图文分开 · 拼图关 · 表态关 · 处理中提示开',
     )).toBeInTheDocument();
   });
 
@@ -152,7 +153,7 @@ describe('the collapsed sections say what is in effect', () => {
     render(<Summary section="output" />);
 
     expect(screen.getByText(
-      '单条 ≤ 4000 字 · 条数不限 · 边写边显示 · 任务卡开 · 图表开 · 拼图开 · 表态开 · 处理中提示关',
+      '单条 ≤ 4000 字 · 条数不限 · 边写边显示 · 任务卡开 · 图表开 · 图文同条 · 拼图开 · 表态开 · 处理中提示关',
     )).toBeInTheDocument();
   });
 

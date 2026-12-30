@@ -49,7 +49,7 @@ Joining a group archives the previous configuration. Leaving copies the group's 
 | Image generation | NovelAI, Gemini, and GPT Image, with presets and configurable parameters |
 | Automation | Cron schedules, reminders, and script tasks |
 | QQ interactions | Images and files, nested forwarded messages, quoted replies, @ mentions, progress reactions, slash commands, and sticker collection and review |
-| Feishu interactions | Images and files, voice and video (the chat model's channel must use the Gemini format), merged forwards, quoted replies, @ mentions, reactions, replies shown as they are written, progress cards for long tasks, charts and image grids, approval cards, and slash commands |
+| Feishu interactions | Images and files, voice and video (the chat model's channel must use the Gemini format), merged forwards, quoted replies, @ mentions, reactions, replies shown as they are written, progress cards for long tasks, charts, text and images in one message, image grids, approval cards, and slash commands |
 
 In groups the bot replies to @ mentions by default. Names, keywords, probability, model-based decisions, and cooldowns are configurable; a Feishu app without permission to read all group messages only responds to @ mentions. The console tests trigger rules using the actual decision logic. Platform-specific capabilities come from each adapter.
 

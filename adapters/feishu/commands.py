@@ -11,6 +11,7 @@ from adapters._shared.inbound_text import sanitize_name
 from adapters._shared.send_guard import OutboundSendContext, target_key_of
 from engine.memory_namespace import conversation_namespace
 
+from .pictures import Pictures
 from .targets import TARGET_CHAT, TARGET_USER, real_key
 
 if TYPE_CHECKING:
@@ -185,11 +186,17 @@ class Commands:
             idempotency_key=f"feature:{facts.message_id}", conversation_key=facts.conversation.conversation_key,
         )
         answer = str(result.get("text") or "")
-        if answer:
-            await adapter.outbox.send_text(target, answer, context=context)
+        attachments = [item for item in result.get("attachments") or [] if isinstance(item, dict)]
+
+        async def say(pictures: Pictures | None = None) -> None:
+            if not answer:
+                return
+            await adapter.outbox.send_text(target, answer, context=context, pictures=pictures)
             if facts.conversation.is_group:
                 adapter.record_bot_line(arrival.chat_id, answer)
-        attachments = [item for item in result.get("attachments") or [] if isinstance(item, dict)]
+
         if attachments:
-            await adapter.outbox.send_attachments(target, attachments, context=context)
+            await adapter.outbox.together(target, attachments, say, context=context)
+        else:
+            await say()
         return True

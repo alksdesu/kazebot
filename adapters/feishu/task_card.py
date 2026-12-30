@@ -11,6 +11,7 @@ from clonoth_sdk.state import TriggerInfo
 
 from . import cardkit, task_view
 from .outbound import RenderedPart
+from .pictures import Pictures
 from .streaming import FAILURES, ReplyDraft
 
 if TYPE_CHECKING:
@@ -60,9 +61,11 @@ class TaskCard(ReplyDraft):
             self._stale = True
             self._wake()
 
-    async def settle(self, parts: Sequence[RenderedPart], *, transcript: str) -> int:
+    async def settle(
+        self, parts: Sequence[RenderedPart], *, transcript: str, pictures: Pictures | None = None,
+    ) -> int:
         self.board.end(PHASE_DONE)
-        return await super().settle(parts, transcript=transcript)
+        return await super().settle(parts, transcript=transcript, pictures=pictures)
 
     async def withdraw(self, outcome: str = PHASE_STOPPED) -> None:
         """这一轮到头了：换成收尾的样子留着。回答没写在卡片上的，卡片上就只有经过。"""

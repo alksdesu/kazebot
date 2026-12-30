@@ -13,6 +13,7 @@ from adapters._shared.task_board import PHASE_STOPPED
 from . import cardkit, im, rich_reply
 from .api import ApiError, HttpFailed
 from .outbound import RenderedPart, card_markdown, summary_line
+from .pictures import Pictures
 
 if TYPE_CHECKING:
     from .adapter import FeishuAdapter
@@ -74,6 +75,8 @@ class ReplyDraft:
         self._session: cardkit.CardSession | None = None
         # 定稿时卡片装下了前几条的正文；None 是还没定稿。
         self._carried: int | None = None
+        # 定稿时接在正文下面的图。
+        self._illustrations: list[dict[str, Any]] = []
         self.message_id = ""
 
     def show(self, text: str) -> None:
@@ -96,13 +99,18 @@ class ReplyDraft:
             # 只等不连带：等的这一方被取消时，写到一半的那次请求照样走完。
             await asyncio.wait({self._follower})
 
-    async def settle(self, parts: Sequence[RenderedPart], *, transcript: str) -> int:
+    async def settle(
+        self, parts: Sequence[RenderedPart], *, transcript: str, pictures: Pictures | None = None,
+    ) -> int:
         """换成定稿，返回卡片装下了前几条的正文；0 是卡片没用上，全都照普通消息发。
 
         transcript 是这条回复留档的样子，之后有人引用这张卡片时拿它当原文。
+        pictures 要跟在整条回复的最后，正文全装下了才放得进来，放进来了记在它的 carried 上。
         """
         await self.close()
         if self._carried is not None:
+            if pictures is not None:
+                pictures.carried = bool(self._illustrations)
             return self._carried
         if self._session is None:
             return 0
@@ -110,17 +118,45 @@ class ReplyDraft:
         if not text:
             await self.withdraw()
             return 0
+        note = ""
         try:
-            await self._rewrite(self._session, text)
+            if count == len(parts) and pictures is not None and await self._illustrate(self._session, text, pictures):
+                pictures.carried = True
+                note = f"\n{pictures.journal}"
+            else:
+                await self._rewrite(self._session, text)
         except FAILURES as error:
             logger.warning("feishu reply draft not settled, the reply goes out as messages: %s", error)
             await self.withdraw()
             return 0
         self._carried = count
         adapter = self._adapter
-        adapter.card_texts.put(self.message_id, transcript)
-        await adapter.features.record_outbound(adapter.bot, self._target, self._plain(text), self.message_id)
+        adapter.card_texts.put(self.message_id, f"{transcript}{note}")
+        await adapter.features.record_outbound(
+            adapter.bot, self._target, f"{self._plain(text)}{note}", self.message_id,
+        )
         return count
+
+    async def _illustrate(self, session: cardkit.CardSession, text: str, pictures: Pictures) -> bool:
+        """带着图定稿。图传不上去、卡片装不下、平台不收都给假：正文照旧定稿，图另发。"""
+        try:
+            await pictures.upload(self._adapter.api)
+        except FAILURES as error:
+            logger.info("feishu pictures not uploaded, the reply draft settles without them: %s", error)
+            return False
+        self._illustrations = pictures.elements()
+        try:
+            if cardkit.card_size(self._final_card(text)) <= cardkit.CARD_LIMIT_BYTES:
+                await self._rewrite(session, text)
+                return True
+        except FAILURES as error:
+            self._illustrations = []
+            if not isinstance(error, ApiError):
+                # 不知道换上去没有，再换一次图可能留在卡片上又另发一遍。
+                raise
+            logger.info("feishu refused the pictures in the reply draft, they go out apart: %s", error)
+        self._illustrations = []
+        return False
 
     async def withdraw(self, outcome: str = PHASE_STOPPED) -> None:
         """这张卡片不作数了。定了稿的不动；撤不回来的标上没写完，免得一直像是还在写。
@@ -151,10 +187,10 @@ class ReplyDraft:
         return summary_line(self._plain(text))
 
     def _answer(self, text: str) -> list[dict[str, Any]]:
-        """定稿的正文在卡片里的组件。"""
-        if self._charts and rich_reply.has_chart(text):
-            return rich_reply.elements(text)
-        return [cardkit.answer_element(text)]
+        """定稿的正文在卡片里的组件，有图的接在下面。"""
+        charted = self._charts and rich_reply.has_chart(text)
+        written = rich_reply.elements(text) if charted else [cardkit.answer_element(text)]
+        return [*written, *self._illustrations]
 
     def _draft_card(self, text: str) -> dict[str, Any]:
         """正写着、写到 text 的那张卡片。"""

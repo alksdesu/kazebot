@@ -38,6 +38,7 @@ const OutputSummary = () => {
   const streaming = useAppliedValue<boolean>('enable_reply_streaming', false);
   const taskCard = useAppliedValue<boolean>('enable_task_card', true);
   const charts = useAppliedValue<boolean>('enable_reply_charts', true);
+  const textWithImages = useAppliedValue<boolean>('enable_text_with_images', true);
   const imageGrid = useAppliedValue<boolean>('enable_image_grid', true);
   return <>{joinFacts([
     `单条 ≤ ${limit} 字`,
@@ -45,6 +46,7 @@ const OutputSummary = () => {
     streaming ? '边写边显示' : '写完再发',
     `任务卡${taskCard ? '开' : '关'}`,
     `图表${charts ? '开' : '关'}`,
+    textWithImages ? '图文同条' : '图文分开',
     `拼图${imageGrid ? '开' : '关'}`,
     reactions ? '表态开' : '表态关',
     working ? '处理中提示开' : '处理中提示关',

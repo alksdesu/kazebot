@@ -104,6 +104,11 @@ def chart(spec: Mapping[str, Any]) -> dict[str, Any]:
     return {"tag": "chart", "chart_spec": dict(spec)}
 
 
+def picture(image_key: str) -> dict[str, Any]:
+    """单独一张图。"""
+    return markdown(f"![图片]({image_key})")
+
+
 def image_grid(mode: str, image_keys: Sequence[str]) -> dict[str, Any]:
     """几张图拼成一组，mode 是平台的拼法。"""
     return {

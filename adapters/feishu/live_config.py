@@ -149,7 +149,11 @@ LIVE_KEYS: tuple[LiveKey, ...] = (
     ),
     LiveKey(
         "enable_image_grid", "output.image_grid", BOOL, True,
-        ui=toggle("多图拼成一组", "一条回复带两张以上图片时拼在一张卡片里。关着是一张一条。"),
+        ui=toggle("多图拼成一组", "一条回复带两张以上图片时拼在一张卡片里。关着时一张张分开排。"),
+    ),
+    LiveKey(
+        "enable_text_with_images", "output.text_with_images", BOOL, True,
+        ui=toggle("图文同条", "回复里既有字又有图时，图接在字下面发成一条。关着是字一条、图另发。"),
     ),
     LiveKey(
         "enable_reactions", "extensions.reactions", BOOL, True,

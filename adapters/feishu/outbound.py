@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Mapping, Sequence
 
 from adapters._shared.inbound_text import compact_text
 from adapters._shared.outbound import (
@@ -56,9 +56,9 @@ def summary_line(text: str) -> str:
     return compact_text(strip_markup(_TAG.sub("", text), FEISHU_MARKERS), _SUMMARY_CHARS)
 
 
-def post_content(markdown: str) -> dict[str, Any]:
-    """一段 Markdown 包成富文本消息的内容。md 段独占一段，整条回复就这一段。"""
-    return {_POST_LANGUAGE: {"content": [[{"tag": "md", "text": markdown}]]}}
+def post_content(markdown: str, extra: Sequence[Sequence[Mapping[str, Any]]] = ()) -> dict[str, Any]:
+    """一段 Markdown 包成富文本消息的内容。md 段独占一段；extra 是接在后面的段落。"""
+    return {_POST_LANGUAGE: {"content": [[{"tag": "md", "text": markdown}], *map(list, extra)]}}
 
 
 @dataclass(frozen=True)

@@ -88,10 +88,7 @@ class FeishuCallbacks:
         if context.no_reply:
             self._stay_silent(trigger, target)
             return
-        if text:
-            await adapter.outbox.deliver(target, text, context=context, record=True, draft=draft)
-        if attachments:
-            await adapter.outbox.send_attachments(target, attachments, context=context)
+        await adapter.outbox.reply(target, text, attachments, context=context, record=True, draft=draft)
 
     async def send_intermediate_reply(
         self, trigger: TriggerInfo, text: str, *, delivery_context: OutboundSendContext | None = None,
@@ -117,10 +114,7 @@ class FeishuCallbacks:
             platform_data=callback_data.get("platform_data"), conversation_key=conversation_key,
         )
         if not context.no_reply:
-            if text:
-                await adapter.outbox.deliver(target, text, context=context, record=True)
-            if attachments:
-                await adapter.outbox.send_attachments(target, attachments, context=context)
+            await adapter.outbox.reply(target, text, attachments, context=context, record=True)
         if is_final:
             # 没有触发可依的最终回复：排队等这一轮的会话靠它放行。
             adapter.reply_waiters.finished(context.source_inbound_seq)

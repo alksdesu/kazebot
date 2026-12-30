@@ -503,6 +503,23 @@ class TestAnswer:
 
         play(tmp_path, scenario, **QUIET)
 
+    def test_a_picture_in_the_answer_sits_on_the_card(self, tmp_path: Path) -> None:
+        async def scenario(stage: Stage) -> None:
+            chart = tmp_path / "data" / "out" / "chart.png"
+            chart.parent.mkdir(parents=True)
+            chart.write_bytes(PNG)
+            await stage.receive(message_event("画个图", private=True))
+            await does(stage, plan(STEP_DONE))
+
+            await stage.answer("画好了", attachments=[{"path": "data/out/chart.png"}])
+
+            assert answer(stage) == "画好了" and tags(stage) == ["1/1", "已完成"]
+            [key] = stage.platform.uploads
+            assert body(stage)[-2]["content"] == f"![图片]({key})"
+            assert len(stage.platform.posted) == 1
+
+        play(tmp_path, scenario, **QUIET)
+
     def test_a_chart_in_the_answer_is_drawn_on_the_card(self, tmp_path: Path) -> None:
         async def scenario(stage: Stage) -> None:
             await stage.receive(message_event("画个图", private=True))

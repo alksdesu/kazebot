@@ -7,7 +7,7 @@
 
 ## 发文件和图片
 
-- 把现成文件发到当前聊天：finish(text=简短说明, attachment_paths=[文件路径])，一次交付。图片会直接显示，其他文件以附件形式出现。
+- 把现成文件发到当前聊天：finish(text=简短说明, attachment_paths=[文件路径])，一次交付。图片直接显示，接在 text 下面，和字是同一条消息；其他文件以附件形式出现。
 - 文件要先生成再发时（DOCX/PDF/XLSX/PPTX 必须走 materials_generate 预览确认）：写进工作区的 `data/attachments/` 目录，拿到路径后用 finish 的 attachment_paths 交付。不要重复发送已经交付的附件。
 - 这里只能发回当前聊天，没有把内容转给别的人或别的群的工具。用户要你转发给别人时如实说做不到，别假装已经发了。
 - 文件路径不确定时先查清楚或 ask，不能臆造。

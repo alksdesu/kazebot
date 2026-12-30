@@ -1,11 +1,11 @@
-"""出站：模型的一条回复变成几条飞书消息发出去，每条都受防重保护。附件、表情包、卡片、图表、拼图和表态也在这里。"""
+"""出站：模型的一条回复变成几条飞书消息发出去，每条都受防重保护。附件、表情包、卡片、图表、配图和表态也在这里。"""
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import logging
 import time
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping, Sequence
@@ -27,15 +27,15 @@ from adapters._shared.send_guard import (
     image_content_identity,
     protected_claim_send,
 )
-from adapters._shared.task_receipts import KIND_FILE, KIND_MESSAGE, claimed_status
-from engine.attachments import resolve_attachment_file, sniff_image_mime
-from platforms.builtin import FEISHU
+from adapters._shared.task_receipts import KIND_FILE, KIND_MESSAGE, STATUS_SENT, claimed_status
+from engine.attachments import resolve_attachment_file
 from stickers import files as sticker_files
 from stickers.store import Sticker
 
 from . import cardkit, im, rich_reply
 from .api import FAULT_RETRY, ApiError, HttpFailed
 from .outbound import RenderedPart, ReplyRenderer, card_markdown, post_content, summary_line
+from .pictures import GROUP_MAX, IMAGE_LIMIT_BYTES, Loaded, Pictures, beside_text, without
 from .targets import address, is_chat, may_mention_everyone, target_id, target_identity
 
 if TYPE_CHECKING:
@@ -56,9 +56,6 @@ _DEDUPE_SAFE_SEC = 45 * 60.0
 _FIRST_TRIES_KEPT = 5000
 _HELD_ADDRESSES_KEPT = 5000
 _REACTED_KEPT = 2000
-_IMAGE_LIMIT_BYTES = FEISHU.capabilities.images.max_bytes
-# 拼图的版式最多排三行三列。
-_GRID_MAX = 9
 _GRID_SUMMARY = "[图片]"
 
 SendOperation = Callable[[str], Awaitable[im.Sent]]
@@ -83,29 +80,6 @@ def _not_started(what: str, error: BaseException) -> SendNotStartedError:
 def _content_rejected(error: SendError) -> bool:
     """平台明确不收这份内容：原样重发还是同一个结果，换个发法才有用。"""
     return isinstance(error.cause, ApiError) and error.cause.fault != FAULT_RETRY
-
-
-def _grid_mode(count: int) -> str:
-    """几张图用哪种拼法：两张、三张各有专门的版式，再多按两列、三列等分。"""
-    if count == 2:
-        return "double"
-    if count == 3:
-        return "triple"
-    return "bisect" if count <= 6 else "trisect"
-
-
-@dataclass(frozen=True)
-class _Loaded:
-    """读进来、核对过的一个附件。index 是它在这条回复的附件里排第几。"""
-
-    index: int
-    name: str
-    raw: bytes
-
-    @property
-    def is_image(self) -> bool:
-        """能当图片发的：认得出是图、又没超过平台的图片上限。"""
-        return bool(sniff_image_mime(self.raw)) and len(self.raw) <= _IMAGE_LIMIT_BYTES
 
 
 class Outbox:
@@ -243,36 +217,49 @@ class Outbox:
 
     async def send_text(
         self, target: Mapping[str, Any], text: str, *, context: OutboundSendContext | None = None,
+        pictures: Pictures | None = None,
     ) -> str:
-        """发一条通知：先过群里的发送策略，再发出去。"""
+        """发一条通知：先过群里的发送策略，再发出去。pictures 接在字下面，接没接上看它自己的 carried。"""
         adapter = self._adapter
+        context = self._context(target, context)
         await adapter.features.check_send(adapter.bot, target)
-        return await self.post_markdown(target, text, context=context)
+        message_id = ""
+        if pictures is not None:
+            message_id = await self._post_illustrated(
+                target, text, pictures, context=context, apart=(self._key(target, text, context),),
+            )
+        return message_id or await self.post_markdown(target, text, context=context)
 
     async def send_card(
         self, target: Mapping[str, Any], card: Mapping[str, Any], *, context: OutboundSendContext, summary: str,
         journal: bool = True,
     ) -> tuple[str, str]:
-        """发一张卡片，返回 (消息 ID, 卡片实体 ID)。实体建在发送里：一个实体只能发一次，重试要另建。
+        """发一张卡片，返回 (消息 ID, 卡片实体 ID)。
 
         消息流水一条消息只收第一次写入：字还没定的卡片 journal 给假，定了稿由调用方自己记。
         """
-        api = self._adapter.api
         created: list[str] = []
 
         async def send(uuid: str) -> im.Sent:
-            try:
-                card_id = await cardkit.create_card(api, card)
-            except (ApiError, HttpFailed) as error:
-                raise _not_started("建卡片", error) from error
+            card_id = await self._create_card(card)
             created.append(card_id)
-            return await self._post(target, im.MSG_INTERACTIVE, cardkit.card_message_content(card_id), uuid)
+            return await self._post_card(target, card_id, uuid)
 
         message_id = await self._claimed(
             target, self._key(target, f"card:{summary}", context), send, context=context,
             journal=summary if journal else None,
         )
         return message_id, created[-1] if created else ""
+
+    async def _create_card(self, card: Mapping[str, Any]) -> str:
+        """建一个卡片实体。只在发送里调用：一个实体只能发一次，重试要另建。"""
+        try:
+            return await cardkit.create_card(self._adapter.api, card)
+        except (ApiError, HttpFailed) as error:
+            raise _not_started("建卡片", error) from error
+
+    async def _post_card(self, target: Mapping[str, Any], card_id: str, uuid: str) -> im.Sent:
+        return await self._post(target, im.MSG_INTERACTIVE, cardkit.card_message_content(card_id), uuid)
 
     def renderer(self, target: Mapping[str, Any]) -> ReplyRenderer:
         live = self._adapter.live
@@ -291,11 +278,48 @@ class Outbox:
         if reply_ref and restored and self._adapter.live.reply_to_trigger:
             target["reply_to"] = reply_ref
 
+    async def reply(
+        self, target: dict[str, Any], text: str, attachments: list[dict[str, Any]], *,
+        context: OutboundSendContext, record: bool, draft: "ReplyDraft | None" = None,
+    ) -> None:
+        """发一条模型回复，连同它带的附件。头几张图尽量和正文排在同一条里，其余的跟在后面另发。"""
+        if text and not attachments:
+            await self.deliver(target, text, context=context, record=record, draft=draft)
+        elif attachments and not text:
+            await self.send_attachments(target, attachments, context=context)
+        elif text:
+            await self.together(
+                target, attachments, lambda pictures: self.deliver(
+                    target, text, context=context, record=record, draft=draft, pictures=pictures,
+                ),
+                context=context,
+            )
+
+    async def together(
+        self, target: Mapping[str, Any], attachments: list[dict[str, Any]],
+        say: Callable[[Pictures | None], Awaitable[Any]], *, context: OutboundSendContext,
+    ) -> None:
+        """先发正文再发附件。say 拿到能和正文排在一条里的那几张图，排进去了的不再另发。"""
+        adapter = self._adapter
+        loaded, errors = await self._load_all(attachments)
+        pictures = None
+        if adapter.live.enable_text_with_images:
+            pictures = beside_text(loaded, grid=adapter.live.enable_image_grid)
+        await say(pictures)
+        if pictures is not None and pictures.carried:
+            key = self._key(target, f"pictures:{pictures.identity}", context.child("pictures"))
+            await adapter.receipts.report(context, target, KIND_FILE, key, STATUS_SENT, len(pictures.items))
+        await self._send_loaded(target, attachments, without(loaded, pictures), errors, context=context)
+
     async def deliver(
         self, target: dict[str, Any], text: str, *, context: OutboundSendContext, record: bool,
-        draft: "ReplyDraft | None" = None,
+        draft: "ReplyDraft | None" = None, pictures: Pictures | None = None,
     ) -> list[str]:
-        """发一条模型回复，返回发出去的每条消息的 ID。draft 是这一轮边写边显示的那张卡片，正文定稿在它上面。"""
+        """发一条模型回复的正文，返回发出去的每条消息的 ID。
+
+        draft 是这一轮边写边显示的那张卡片，正文定稿在它上面。pictures 接在最后一段字下面，
+        接上了记在它自己的 carried 上，没接上由调用方另发。
+        """
         adapter = self._adapter
         self.adopt_context(target, context)
         body, reactions = extract_reactions(text)
@@ -312,7 +336,10 @@ class Outbox:
         chat_id = target_id(target)
         # 清空上下文时还在飞的回复照发，但它是上一段上下文的产物，不能落回刚清空的窗口。
         stale = in_chat and adapter.barriers.is_stale(chat_id, int(context.source_inbound_seq or 0))
-        carried = await draft.settle(parts, transcript=renderer.plain(body)) if draft is not None else 0
+        carried = 0
+        if draft is not None:
+            carried = await draft.settle(parts, transcript=renderer.plain(body), pictures=pictures)
+        last = max((index for index, part in enumerate(parts) if part.text), default=-1)
         sent: list[str] = [draft.message_id] if carried else []
         # 这条回复里挑过的图，后面几条不再挑。
         selected: set[str] = set()
@@ -320,7 +347,10 @@ class Outbox:
             for index, part in enumerate(parts):
                 # 卡片上已经有的正文不再发一遍，那一条点名的表情包照发。
                 pending = replace(part, text="") if index < carried else part
-                sent.extend(await self._deliver_part(target, pending, index, context=context, selected=selected))
+                sent.extend(await self._deliver_part(
+                    target, pending, index, context=context, selected=selected,
+                    pictures=pictures if index == last else None,
+                ))
         if in_chat:
             adapter.presence.bot_spoke(chat_id, time.time())
         if record and in_chat and not stale:
@@ -329,13 +359,20 @@ class Outbox:
 
     async def _deliver_part(
         self, target: Mapping[str, Any], part: RenderedPart, index: int, *,
-        context: OutboundSendContext, selected: set[str],
+        context: OutboundSendContext, selected: set[str], pictures: Pictures | None = None,
     ) -> list[str]:
         # 引用只挂在第一条上，条条都引用同一句就成了刷屏；表情包跟在正文后面，也不引用。
         plain = {**target, "reply_to": ""}
         sent: list[str] = []
         if part.text:
-            sent.append(await self._post_part(target if index == 0 else plain, part.text, index, context=context))
+            addressed = target if index == 0 else plain
+            message_id = ""
+            if pictures is not None:
+                message_id = await self._post_illustrated(
+                    addressed, part.text, pictures, context=context.child(f"part:{index}"),
+                    apart=self._part_keys(target, part.text, index, context),
+                )
+            sent.append(message_id or await self._post_part(addressed, part.text, index, context=context))
         for position, name in enumerate(part.emoji):
             message_id = await self._send_sticker(
                 plain, name, context=context.child(f"part:{index}:sticker:{position}"), selected=selected,
@@ -343,6 +380,81 @@ class Outbox:
             if message_id:
                 sent.append(message_id)
         return sent
+
+    async def _post_illustrated(
+        self, target: Mapping[str, Any], text: str, pictures: Pictures, *, context: OutboundSendContext,
+        apart: Sequence[str],
+    ) -> str:
+        """一条正文下面接上这几张图，发成一条。发不成给空串，图文照旧分开发。
+
+        apart 是这段正文单独发时用的防重键：已经那样发过、正在发、不知道发没发成的，都不再合成一条。
+        """
+        adapter = self._adapter
+        together = context.child("illustrated")
+        key = self._key(target, f"illustrated:{text}:{pictures.identity}", together)
+        charted = adapter.live.enable_reply_charts and rich_reply.has_chart(text)
+        said = rich_reply.plain(text) if charted else text
+        # 拼成一组的图和图表只有卡片画得出来，其余的就是一条普通消息。
+        as_card = charted or pictures.tiled
+
+        def card() -> dict[str, Any]:
+            body = card_markdown(text)
+            written = rich_reply.elements(body) if charted else [cardkit.markdown(body)]
+            return cardkit.card([*written, *pictures.elements()], summary=summary_line(said))
+
+        def post() -> dict[str, Any]:
+            return post_content(text, pictures.paragraphs())
+
+        if await adapter.outbound.state(key) is None:
+            for alone in apart:
+                if await adapter.outbound.state(alone) is not None:
+                    return ""
+            try:
+                await pictures.upload(adapter.api)
+            except (ApiError, HttpFailed) as error:
+                logger.info("feishu pictures not uploaded, the text goes out alone: %s", error)
+                return ""
+            fits = (
+                cardkit.card_size(card()) <= cardkit.CARD_LIMIT_BYTES if as_card
+                else im.body_size(im.MSG_POST, post()) <= im.RICH_BODY_LIMIT_BYTES
+            )
+            if not fits:
+                return ""
+
+        async def send(uuid: str) -> im.Sent:
+            await self._upload(pictures)
+            if as_card:
+                return await self._post_card(target, await self._create_card(card()), uuid)
+            return await self._post(target, im.MSG_POST, post(), uuid)
+
+        try:
+            message_id = await self._claimed(
+                target, key, send, context=together, journal=f"{said}\n{pictures.journal}",
+            )
+        except SendError as error:
+            if not _content_rejected(error):
+                raise
+            logger.info("feishu refused the text with its pictures, they go out apart: %s", error)
+            return ""
+        pictures.carried = True
+        if as_card:
+            adapter.card_texts.put(message_id, f"{text}\n{pictures.journal}")
+        return message_id
+
+    def _part_keys(
+        self, target: Mapping[str, Any], text: str, index: int, context: OutboundSendContext,
+    ) -> tuple[str, str]:
+        """一条正文不带图时的防重键：普通消息一个，带图表的卡片一个。"""
+        return (
+            self._key(target, f"part:{index}:{text}", context.child(f"part:{index}")),
+            self._key(target, f"card:{rich_reply.plain(text)}", context.child(f"part:{index}:card")),
+        )
+
+    async def _upload(self, pictures: Pictures) -> None:
+        try:
+            await pictures.upload(self._adapter.api)
+        except (ApiError, HttpFailed) as error:
+            raise _not_started("上传图片", error) from error
 
     async def _post_part(
         self, target: Mapping[str, Any], text: str, index: int, *, context: OutboundSendContext,
@@ -415,7 +527,7 @@ class Outbox:
         if path is None:
             return None
         try:
-            return path if 0 < path.stat().st_size <= _IMAGE_LIMIT_BYTES else None
+            return path if 0 < path.stat().st_size <= IMAGE_LIMIT_BYTES else None
         except OSError:
             return None
 
@@ -427,25 +539,38 @@ class Outbox:
             raw = path.read_bytes()
         except OSError:
             return b""
-        return raw if 0 < len(raw) <= _IMAGE_LIMIT_BYTES else b""
+        return raw if 0 < len(raw) <= IMAGE_LIMIT_BYTES else b""
 
     async def send_attachments(
         self, target: Mapping[str, Any], attachments: list[dict[str, Any]], *, context: OutboundSendContext,
     ) -> None:
-        """模型交付的文件和图片。全部试过一遍再报错，一个坏文件不拦住其余的。"""
-        adapter = self._adapter
-        target = dict(target)
-        self.adopt_context(target, context)
-        # 只有附件的回复也得过安静期，和带字的一样。
-        await adapter.features.check_send(adapter.bot, target)
+        """模型交付的文件和图片，没有正文的那种。"""
+        loaded, errors = await self._load_all(attachments)
+        await self._send_loaded(target, attachments, loaded, errors, context=context)
+
+    async def _load_all(self, attachments: Sequence[Mapping[str, Any]]) -> tuple[list[Loaded], list[BaseException]]:
+        """把附件都读进来，返回读到的和读不了的。"""
+        loaded: list[Loaded] = []
         errors: list[BaseException] = []
-        plain = {**target, "reply_to": ""}
-        loaded: list[_Loaded] = []
         for index, attachment in enumerate(attachments):
             try:
                 loaded.append(await self._load_attachment(index, attachment))
             except SendError as error:
                 errors.append(error)
+        return loaded, errors
+
+    async def _send_loaded(
+        self, target: Mapping[str, Any], attachments: list[dict[str, Any]], loaded: Sequence[Loaded],
+        errors: list[BaseException], *, context: OutboundSendContext,
+    ) -> None:
+        """发读进来的附件。全部试过一遍再报错，一个坏文件不拦住其余的；errors 是读的时候就坏了的那几个。"""
+        adapter = self._adapter
+        target = dict(target)
+        self.adopt_context(target, context)
+        if loaded or errors:
+            # 只有附件的回复也得过安静期，和带字的一样。
+            await adapter.features.check_send(adapter.bot, target)
+        plain = {**target, "reply_to": ""}
         for batch in self._batches(loaded):
             try:
                 await self._send_batch(plain, batch, context=context)
@@ -455,7 +580,7 @@ class Outbox:
             raise AttachmentBatchError(errors)
         await adapter.features.register_sent_attachments(adapter.bot, target, attachments, context)
 
-    async def _load_attachment(self, index: int, attachment: Mapping[str, Any]) -> _Loaded:
+    async def _load_attachment(self, index: int, attachment: Mapping[str, Any]) -> Loaded:
         rel_path = str(attachment.get("path") or "")
         path = resolve_attachment_file(self._adapter.settings.workspace, rel_path)
         if path is None:
@@ -466,26 +591,26 @@ class Outbox:
             raise SendContractError(f"附件读不出来：{rel_path!r}（{error}）") from error
         if not raw:
             raise SendContractError(f"附件是空文件：{rel_path!r}")
-        loaded = _Loaded(index, str(attachment.get("name") or path.name), raw)
+        loaded = Loaded(index, str(attachment.get("name") or path.name), raw)
         if not loaded.is_image and len(raw) > im.FILE_UPLOAD_LIMIT_BYTES:
             limit = im.FILE_UPLOAD_LIMIT_BYTES // (1024 * 1024)
             raise SendContractError(f"附件超过飞书 {limit} MB 的上限：{loaded.name}")
         return loaded
 
-    def _batches(self, loaded: Sequence[_Loaded]) -> list[list[_Loaded]]:
+    def _batches(self, loaded: Sequence[Loaded]) -> list[list[Loaded]]:
         """附件怎么分成一条条消息：挨着的几张图拼成一组，一组排不下的另起一组；文件各自一条。"""
         grids = self._adapter.live.enable_image_grid
-        batches: list[list[_Loaded]] = []
+        batches: list[list[Loaded]] = []
         for item in loaded:
             last = batches[-1] if batches else None
-            if grids and item.is_image and last is not None and last[-1].is_image and len(last) < _GRID_MAX:
+            if grids and item.is_image and last is not None and last[-1].is_image and len(last) < GROUP_MAX:
                 last.append(item)
             else:
                 batches.append([item])
         return batches
 
     async def _send_batch(
-        self, target: Mapping[str, Any], batch: Sequence[_Loaded], *, context: OutboundSendContext,
+        self, target: Mapping[str, Any], batch: Sequence[Loaded], *, context: OutboundSendContext,
     ) -> None:
         if len(batch) > 1:
             try:
@@ -507,31 +632,23 @@ class Outbox:
             raise AttachmentBatchError(errors)
 
     async def _send_image_grid(
-        self, target: Mapping[str, Any], images: Sequence[_Loaded], *, context: OutboundSendContext,
+        self, target: Mapping[str, Any], images: Sequence[Loaded], *, context: OutboundSendContext,
     ) -> str:
-        """几张图拼在一张卡片里发。图片和卡片都建在发送里：重试时卡片实体要另建。"""
-        api = self._adapter.api
-        identity = hashlib.sha256("".join(image_content_identity(image.raw) for image in images).encode()).hexdigest()
+        """几张图拼在一张卡片里发。"""
+        pictures = Pictures(tuple(images), grid=True)
 
         async def send(uuid: str) -> im.Sent:
-            try:
-                keys = [await im.upload_image(api, image.raw) for image in images]
-            except (ApiError, HttpFailed) as error:
-                raise _not_started("上传图片", error) from error
-            card = cardkit.card([cardkit.image_grid(_grid_mode(len(keys)), keys)], summary=_GRID_SUMMARY)
-            try:
-                card_id = await cardkit.create_card(api, card)
-            except (ApiError, HttpFailed) as error:
-                raise _not_started("建卡片", error) from error
-            return await self._post(target, im.MSG_INTERACTIVE, cardkit.card_message_content(card_id), uuid)
+            await self._upload(pictures)
+            card = cardkit.card(pictures.elements(), summary=_GRID_SUMMARY)
+            return await self._post_card(target, await self._create_card(card), uuid)
 
         return await self._claimed(
-            target, self._key(target, f"image-grid:sha256:{identity}", context), send, context=context,
-            journal=" ".join(f"[图片: {image.name}]" for image in images), kind=KIND_FILE,
+            target, self._key(target, f"image-grid:{pictures.identity}", context), send, context=context,
+            journal=pictures.journal, kind=KIND_FILE,
         )
 
     async def _send_attachment(
-        self, target: Mapping[str, Any], attachment: _Loaded, *, context: OutboundSendContext,
+        self, target: Mapping[str, Any], attachment: Loaded, *, context: OutboundSendContext,
     ) -> str:
         raw, name = attachment.raw, attachment.name
         if attachment.is_image:

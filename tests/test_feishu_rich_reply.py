@@ -73,6 +73,15 @@ def document(workspace: Path) -> dict[str, Any]:
     return {"path": "data/out/report.txt"}
 
 
+def paragraphs(posted: Posted) -> list[list[dict[str, Any]]]:
+    return posted.content["zh_cn"]["content"]
+
+
+def pictured(stage: Stage, posted: Posted) -> list[bytes]:
+    """一条普通消息里排着的图，按顺序。"""
+    return [stage.platform.uploads[part["image_key"]] for [part] in paragraphs(posted) if part["tag"] == "img"]
+
+
 def kinds(stage: Stage) -> list[str]:
     return [posted.msg_type for posted in stage.platform.posted]
 
@@ -334,10 +343,10 @@ class TestImageGrids:
         async def scenario(stage: Stage) -> None:
             await stage.receive(message_event("出图", private=True))
 
-            await stage.answer("给你", attachments=[picture(tmp_path, index) for index in range(count)])
+            await stage.answer("", attachments=[picture(tmp_path, index) for index in range(count)])
 
-            text, grid = stage.platform.posted
-            assert (text.msg_type, grid.msg_type) == ("post", "interactive")
+            [grid] = stage.platform.posted
+            assert grid.msg_type == "interactive"
             [layout] = elements(stage, grid)
             assert (layout["tag"], layout["combination_mode"]) == ("img_combination", mode)
             keys = [image["img_key"] for image in layout["img_list"]]
@@ -419,5 +428,195 @@ class TestImageGrids:
                 await stage.answer("", attachments=attachments)
 
             assert kinds(stage) == ["interactive"]
+
+        play(tmp_path, scenario, **QUIET)
+
+
+class TestTextWithPictures:
+    def test_one_picture_sits_under_the_text_of_an_ordinary_message(self, tmp_path: Path) -> None:
+        async def scenario(stage: Stage) -> None:
+            family(stage.platform)
+            await stage.receive(message_event("出图", at_bot=True, message_id="om_ask"))
+
+            await stage.answer("给你", attachments=[picture(tmp_path, 1)], task_id="t-1")
+
+            [sent] = stage.platform.posted
+            assert (sent.msg_type, sent.reply_to, sent.markdown) == ("post", "om_ask", "给你")
+            assert pictured(stage, sent) == [png(1)] and len(paragraphs(sent)) == 2
+            journal = [request["body"] for request in stage.core.requests_to(_JOURNAL) if request["body"]["direction"] == "outbound"]
+            assert [(entry["message_id"], entry["text"]) for entry in journal] == [(sent.message_id, "给你\n[图片: p1.png]")]
+            landed = [(receipt["kind"], receipt["count"]) for _, receipt in stage.core.deliveries if receipt["status"] == "sent"]
+            assert landed == [("message", 1), ("file", 1)]
+
+        play(tmp_path, scenario, **QUIET)
+
+    def test_several_pictures_are_laid_out_under_the_text_on_one_card(self, tmp_path: Path) -> None:
+        async def scenario(stage: Stage) -> None:
+            await stage.receive(message_event("出图", private=True))
+
+            await stage.answer("给你", attachments=[picture(tmp_path, index) for index in range(3)])
+
+            [sent] = stage.platform.posted
+            said, grid = elements(stage, sent)
+            assert (said["tag"], said["content"]) == ("markdown", "给你")
+            assert (grid["combination_mode"], len(grid["img_list"])) == ("triple", 3)
+            assert card_of(stage, sent)["config"]["summary"] == {"content": "给你"}
+
+            await stage.receive(message_event("第二张不对", private=True, parent_id=sent.message_id))
+            assert "给你" in stage.submitted["text"] and "[图片: p1.png]" in stage.submitted["text"]
+
+        play(tmp_path, scenario, **QUIET)
+
+    def test_with_grids_off_the_pictures_are_stacked_in_an_ordinary_message(self, tmp_path: Path) -> None:
+        async def scenario(stage: Stage) -> None:
+            await stage.receive(message_event("出图", private=True))
+
+            await stage.answer("给你", attachments=[picture(tmp_path, 1), picture(tmp_path, 2)])
+
+            [sent] = stage.platform.posted
+            assert sent.msg_type == "post" and pictured(stage, sent) == [png(1), png(2)]
+
+        play(tmp_path, scenario, enable_image_grid=False, **QUIET)
+
+    def test_the_pictures_follow_the_last_of_several_parts(self, tmp_path: Path) -> None:
+        async def scenario(stage: Stage) -> None:
+            await stage.receive(message_event("出图", private=True))
+
+            await stage.answer("画好了[SPLIT]给你", attachments=[picture(tmp_path, 1)])
+
+            first, second = stage.platform.posted
+            assert (first.markdown, pictured(stage, first)) == ("画好了", [])
+            assert (second.markdown, pictured(stage, second)) == ("给你", [png(1)])
+
+        play(tmp_path, scenario, **QUIET)
+
+    def test_files_and_pictures_past_one_group_go_out_after_it(self, tmp_path: Path) -> None:
+        async def scenario(stage: Stage) -> None:
+            await stage.receive(message_event("都发我", private=True))
+            attachments = [document(tmp_path), *(picture(tmp_path, index) for index in range(11))]
+
+            await stage.answer("给你", attachments=attachments)
+
+            together, file, rest = stage.platform.posted
+            assert (together.msg_type, file.msg_type, rest.msg_type) == ("interactive", "file", "interactive")
+            assert [len(elements(stage, sent)[-1]["img_list"]) for sent in (together, rest)] == [9, 2]
+
+        play(tmp_path, scenario, **QUIET)
+
+    def test_a_chart_and_a_picture_share_the_card(self, tmp_path: Path) -> None:
+        async def scenario(stage: Stage) -> None:
+            await stage.receive(message_event("营收怎么样", private=True))
+
+            await stage.answer(f"看：\n{fence()}", attachments=[picture(tmp_path, 1)])
+
+            [sent] = stage.platform.posted
+            said, chart, shown = elements(stage, sent)
+            assert (said["tag"], chart["tag"]) == ("markdown", "chart")
+            [key] = stage.platform.uploads
+            assert shown["content"] == f"![图片]({key})"
+
+        play(tmp_path, scenario, **QUIET)
+
+    def test_with_the_switch_off_text_and_picture_go_out_apart(self, tmp_path: Path) -> None:
+        async def scenario(stage: Stage) -> None:
+            await stage.receive(message_event("出图", private=True))
+
+            await stage.answer("给你", attachments=[picture(tmp_path, 1)])
+
+            assert kinds(stage) == ["post", "image"]
+
+        play(tmp_path, scenario, enable_text_with_images=False, **QUIET)
+
+    def test_a_picture_that_does_not_upload_never_holds_back_the_text(self, tmp_path: Path) -> None:
+        async def scenario(stage: Stage) -> None:
+            await stage.receive(message_event("出图", private=True))
+            stage.platform.upload_faults.extend([HttpFailed("timed out", sent=False)] * 2)
+
+            with pytest.raises(SendError):
+                await stage.answer("给你", attachments=[picture(tmp_path, 1)], event_id="reply-a")
+            assert kinds(stage) == ["post"]
+
+            # 重投时字已经单独发过，只补图。
+            await stage.answer("给你", attachments=[picture(tmp_path, 1)], event_id="reply-a")
+            assert kinds(stage) == ["post", "image"] and stage.platform.posted[0].markdown == "给你"
+
+        play(tmp_path, scenario, **QUIET)
+
+    def test_a_card_the_platform_will_not_take_sends_them_apart(self, tmp_path: Path) -> None:
+        async def scenario(stage: Stage) -> None:
+            await stage.receive(message_event("出图", private=True))
+            stage.platform.card_refusals.extend([ApiError(_CARD_REJECTED, "card content invalid")] * 2)
+
+            await stage.answer("给你", attachments=[picture(tmp_path, 1), picture(tmp_path, 2)])
+
+            assert kinds(stage) == ["post", "image", "image"]
+
+        play(tmp_path, scenario, **QUIET)
+
+    def test_a_message_that_only_has_to_wait_is_not_split_up(self, tmp_path: Path) -> None:
+        async def scenario(stage: Stage) -> None:
+            await stage.receive(message_event("出图", private=True))
+            stage.platform.faults.append(ApiError(_RATE_LIMITED, "too many requests"))
+
+            with pytest.raises(SendError) as failure:
+                await stage.answer("给你", attachments=[picture(tmp_path, 1)])
+            assert failure.value.retryable and stage.platform.posted == []
+
+            await stage.answer("给你", attachments=[picture(tmp_path, 1)])
+            [sent] = stage.platform.posted
+            assert pictured(stage, sent) == [png(1)]
+
+        play(tmp_path, scenario, **QUIET)
+
+    def test_text_that_fills_the_message_leaves_no_room_for_the_picture(self, tmp_path: Path) -> None:
+        async def scenario(stage: Stage) -> None:
+            await stage.receive(message_event("写长一点", private=True))
+
+            await stage.answer("字" * 20000, attachments=[picture(tmp_path, 1)])
+
+            assert kinds(stage) == ["post", "image"]
+
+        play(tmp_path, scenario, message_limit=40000, **QUIET)
+
+    @pytest.mark.parametrize("count", [1, 2])
+    def test_the_same_reply_delivered_again_is_not_posted_twice(self, tmp_path: Path, count: int) -> None:
+        async def scenario(stage: Stage) -> None:
+            await stage.receive(message_event("出图", private=True))
+            attachments = [picture(tmp_path, index) for index in range(count)]
+
+            await stage.answer("给你", attachments=attachments, event_id="reply-a")
+            await stage.answer("给你", attachments=attachments, event_id="reply-a")
+
+            assert len(stage.platform.posted) == 1
+
+        play(tmp_path, scenario, **QUIET)
+
+    def test_a_missing_file_holds_back_neither_text_nor_picture(self, tmp_path: Path) -> None:
+        async def scenario(stage: Stage) -> None:
+            await stage.receive(message_event("出图", private=True))
+
+            with pytest.raises(SendError):
+                await stage.answer("给你", attachments=[{"path": "data/out/nowhere.png"}, picture(tmp_path, 1)])
+
+            [sent] = stage.platform.posted
+            assert sent.markdown == "给你" and pictured(stage, sent) == [png(1)]
+
+        play(tmp_path, scenario, **QUIET)
+
+    def test_what_a_command_answers_comes_with_its_pictures(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        async def scenario(stage: Stage) -> None:
+            async def matches(*_: Any) -> bool:
+                return True
+
+            async def handle(*_: Any) -> dict[str, Any]:
+                return {"text": "版本 1，共 2 页。", "attachments": [picture(tmp_path, 1), picture(tmp_path, 2)]}
+
+            monkeypatch.setattr(stage.adapter.features, "matches_command", matches)
+            monkeypatch.setattr(stage.adapter.features, "handle_command", handle)
+
+            await stage.receive(message_event("/资料 预览 1", private=True))
+
+            [sent] = stage.platform.posted
+            assert [item["tag"] for item in elements(stage, sent)] == ["markdown", "img_combination"]
 
         play(tmp_path, scenario, **QUIET)

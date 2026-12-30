@@ -98,7 +98,7 @@ class FakeFeishu:
     open_id_blocked 是不让机器人按 open_id 找人的租户：发给人的消息只有发进单聊会话才收。
     card_faults 里排着的由接下来改卡片的请求吃掉；card_gate 有的话，改卡片要等它放行才答。
     card_refusals 里排着的由接下来建卡片的请求吃掉。
-    recall_faults 里排着的由接下来撤回消息的请求吃掉。
+    recall_faults 里排着的由接下来撤回消息的请求吃掉，upload_faults 里的由接下来的上传吃掉。
     """
 
     posted: list[Posted] = field(default_factory=list)
@@ -122,6 +122,7 @@ class FakeFeishu:
     recall_faults: list[BaseException] = field(default_factory=list)
     # 上传得到的 key → 传上来的内容。
     uploads: dict[str, bytes] = field(default_factory=dict)
+    upload_faults: list[BaseException] = field(default_factory=list)
     faults: list[BaseException | str] = field(default_factory=list)
     open_id_blocked: bool = False
     # 租户已经授权给应用的权限，默认该开的都开了。
@@ -204,6 +205,8 @@ class FakeFeishu:
         return {}
 
     def _upload(self, prefix: str, content: bytes) -> str:
+        if self.upload_faults:
+            raise self.upload_faults.pop(0)
         key = f"{prefix}_{len(self.uploads) + 1}"
         self.uploads[key] = content
         return key
