@@ -145,6 +145,19 @@ class InboundMessageOut(BaseModel):
     deduped: bool = False
 
 
+class PreemptNote(BaseModel):
+    """插进正在跑的任务里的一条补充。没有正文的是软打断：做完手上这一步就停。"""
+
+    revision: int = 0
+    message: str = ""
+    attachments: list = Field(default_factory=list)
+    memory_hints: dict[str, Any] | None = None
+    # 没带是沿用任务原有的输出说明；带了一段都没有的就是清掉。
+    output_guide: dict[str, Any] | None = None
+    # 用户自己发来的；别的任务里的模型插进来的为假
+    from_user: bool = True
+
+
 class Task(BaseModel):
     task_id: str
     session_id: str
@@ -164,13 +177,9 @@ class Task(BaseModel):
     waiting_for_batch_id: str | None = None
     status: TaskStatus = TaskStatus.pending
     cancel_requested: bool = False
-    preempt_requested: bool = False
     preempted_context_ref: str = ""
-    preempt_message: str = ""
-    preempt_attachments: list = Field(default_factory=list)
-    preempt_memory_hints: dict[str, Any] | None = None
-    # 没带是沿用任务原有的输出说明；带了一段都没有的就是清掉。
-    preempt_output_guide: dict[str, Any] | None = None
+    # 还没被 engine 取走的补充，按到的顺序排；preempt_revision 是最后到的那条的编号
+    preempt_queue: list[PreemptNote] = Field(default_factory=list)
     preempt_revision: int = 0
     worker_id: str | None = None
     # 每次领取换一个；complete / renew_lease / cancelled 带回来比对，旧领取的回报一律作废。

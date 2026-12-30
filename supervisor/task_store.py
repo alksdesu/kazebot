@@ -27,7 +27,7 @@ from engine.run_budget import AUTO_CONTINUE_KEY, STEPS_USED_KEY
 from engine.tool_outputs import bounded_for_event
 from platforms.registry import find_platform
 
-from . import active_tasks, child_retention, dispatch_fork, stopped_batch
+from . import active_tasks, child_retention, dispatch_fork, preempt_notes, stopped_batch
 from ._helpers import _now
 from .auto_continue import chain_input
 from .context_calibration import calibrated_chars_per_token
@@ -39,6 +39,7 @@ from .types import (
     Approval,
     ApprovalStatus,
     OutputGuide,
+    PreemptNote,
     RouteStatus,
     Task,
     TaskKind,
@@ -1235,7 +1236,7 @@ class TaskStoreMixin:
         *,
         caller_task_id: str | None = None,
     ) -> bool:
-        """标记单个 task 为 preempt_requested。不影响 session 状态。
+        """给单个 task 插一条补充，排在还没取走的那几条后面。不影响 session 状态。
 
         带 caller_task_id 的是任务里的模型经 engine 发起的：目标不在调用方的会话家族里，或不是能插话的节点任务
         （工具任务、系统任务），都和不存在一样返回 False。适配器不带，它按自己会话的 running_tasks 选目标。
@@ -1246,22 +1247,20 @@ class TaskStoreMixin:
                 return False
             if caller_task_id is not None and not self._family_target_locked(caller_task_id, task):
                 return False
-            task.preempt_requested = True
-            task.preempt_message = message
-            task.preempt_attachments = list(attachments or [])
-            task.preempt_revision += 1
-            task.preempt_memory_hints = None
+            note = PreemptNote(
+                message=message or "", attachments=list(attachments or []), from_user=caller_task_id is None,
+            )
             if memory_hints is not None:
                 from engine.memory_subjects import resolve_load_subjects
 
-                task.preempt_memory_hints = {
+                note.memory_hints = {
                     "subjects": resolve_load_subjects(
                         self.workspace_root, memory_hints.get("subjects"),
                     ),
                 }
-            task.preempt_output_guide = None
             if output_guide is not None:
-                task.preempt_output_guide = output_guide_payload(output_guide) or OutputGuide().task_payload()
+                note.output_guide = output_guide_payload(output_guide) or OutputGuide().task_payload()
+            preempt_notes.add_locked(task, note)
             # [Fork/Merge 2026-05-17] Why: a task can be running inside a
             # temporary entry branch, but session event consumers watch the
             # durable parent session. How: use the task route helper when the
@@ -1287,57 +1286,39 @@ class TaskStoreMixin:
             return True
 
     def consume_preempt_message(self, task_id: str, expected_revision: int | None = None) -> dict:
-        """只清除已确认的补充消息，避免旧请求覆盖刚到的新补充。"""
+        """取走 expected_revision 及之前的补充，不带就全取走；之后才到的留着，下一步再交给 engine。"""
         with self._lock:
             task = self.tasks.get(task_id)
             if task is None:
                 return {"consumed": False, "message": "", "attachments": [], "revision": 0}
-            if expected_revision is not None and expected_revision != task.preempt_revision:
-                return {"consumed": False, "revision": task.preempt_revision}
-            payload = {
-                "consumed": True,
-                "message": task.preempt_message,
-                "attachments": list(task.preempt_attachments),
-                "revision": task.preempt_revision,
-            }
-            if task.preempt_memory_hints is not None:
-                hints = {"subjects": list(task.preempt_memory_hints.get("subjects") or [])}
-                payload["memory_hints"] = hints
-                self._task_context_locked(task)["memory_hints"] = hints
-            if task.preempt_output_guide is not None:
-                guide = dict(task.preempt_output_guide)
-                payload[OUTPUT_GUIDE_KEY] = guide
+            taken = preempt_notes.take_locked(task, expected_revision)
+            content = preempt_notes.merged(taken)
+            if "memory_hints" in content:
+                self._task_context_locked(task)["memory_hints"] = content["memory_hints"]
+            guide = content.get(OUTPUT_GUIDE_KEY)
+            if guide is not None:
                 # 写回任务上：同一个任务之后再恢复运行，用的还是这次的说明。
                 if guide.get("sections"):
                     self._task_context_locked(task)[OUTPUT_GUIDE_KEY] = guide
                 else:
                     self._task_context_locked(task).pop(OUTPUT_GUIDE_KEY, None)
-            task.preempt_message = ""
-            task.preempt_attachments = []
-            task.preempt_memory_hints = None
-            task.preempt_output_guide = None
-            task.preempt_requested = False
-            return payload
+            return {
+                "consumed": bool(taken),
+                "revision": taken[-1].revision if taken else task.preempt_revision,
+                **content,
+            }
 
     def is_task_preempted(self, task_id: str) -> dict:
-        """查询 task 的 preempt 状态，包含 message。"""
+        """查询 task 有没有还没取走的补充，几条的并在一起给。"""
         with self._lock:
             task = self.tasks.get(task_id)
             if task is None:
                 return {"preempted": False, "message": "", "attachments": [], "revision": 0}
-            payload = {
-                "preempted": task.preempt_requested,
-                "message": task.preempt_message,
-                "attachments": list(task.preempt_attachments),
+            return {
+                "preempted": bool(task.preempt_queue),
                 "revision": task.preempt_revision,
+                **preempt_notes.merged(task.preempt_queue),
             }
-            if task.preempt_memory_hints is not None:
-                payload["memory_hints"] = {
-                    "subjects": list(task.preempt_memory_hints.get("subjects") or []),
-                }
-            if task.preempt_output_guide is not None:
-                payload[OUTPUT_GUIDE_KEY] = dict(task.preempt_output_guide)
-            return payload
 
     @staticmethod
     def _task_context_locked(task: Task) -> dict[str, Any]:

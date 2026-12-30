@@ -186,7 +186,8 @@ def test_acknowledging_old_preempt_preserves_new_message_and_hints(state: Superv
     assert state.preempt_task("task", "first", attachments=[{"type": "image"}], memory_hints={"subjects": ["UserA"]})
     first = state.is_task_preempted("task")
     assert state.preempt_task("task", "second", memory_hints={"subjects": ["UserB", "UserUnknown"]})
-    assert state.consume_preempt_message("task", expected_revision=first["revision"])["consumed"] is False
+    taken = state.consume_preempt_message("task", expected_revision=first["revision"])
+    assert (taken["message"], taken["attachments"], taken["revision"]) == ("first", [{"type": "image"}], first["revision"])
     second = state.is_task_preempted("task")
     assert second["message"] == "second"
     assert second["attachments"] == []

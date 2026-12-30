@@ -303,7 +303,7 @@ class TestSupervisorPreempt:
         consumed = state.consume_preempt_message(task.task_id, expected_revision=pending["revision"])
         assert consumed[OUTPUT_GUIDE_KEY] == _NEW_GUIDE
         assert task.input["task_context"][OUTPUT_GUIDE_KEY] == _NEW_GUIDE
-        assert task.preempt_output_guide is None
+        assert not task.preempt_queue
 
     def test_a_preempt_without_a_guide_keeps_the_task_one(self, state: SupervisorState, task: Task) -> None:
         assert state.preempt_task(task.task_id, "follow-up")
@@ -318,11 +318,18 @@ class TestSupervisorPreempt:
         assert state.consume_preempt_message(task.task_id)[OUTPUT_GUIDE_KEY] == _CLEARED
         assert OUTPUT_GUIDE_KEY not in task.input["task_context"]
 
-    def test_a_newer_preempt_without_a_guide_drops_the_older_pending_one(self, state: SupervisorState, task: Task) -> None:
+    def test_a_guide_still_pending_survives_a_newer_preempt_without_one(self, state: SupervisorState, task: Task) -> None:
         state.preempt_task(task.task_id, "first", output_guide=_NEW_GUIDE)
         state.preempt_task(task.task_id, "second")
 
-        assert OUTPUT_GUIDE_KEY not in state.is_task_preempted(task.task_id)
+        assert state.is_task_preempted(task.task_id)[OUTPUT_GUIDE_KEY] == _NEW_GUIDE
+
+    def test_the_latest_of_several_pending_guides_wins(self, state: SupervisorState, task: Task) -> None:
+        state.preempt_task(task.task_id, "first", output_guide=_NEW_GUIDE)
+        state.preempt_task(task.task_id, "second", output_guide=_CLEARED)
+
+        assert state.consume_preempt_message(task.task_id)[OUTPUT_GUIDE_KEY] == _CLEARED
+        assert OUTPUT_GUIDE_KEY not in task.input["task_context"]
 
 
 class TestApi:

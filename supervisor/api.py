@@ -791,7 +791,7 @@ def create_app(
 
     @app.post("/v1/tasks/{task_id}/preempt")
     async def task_preempt(task_id: str, request: Request) -> dict[str, Any]:
-        """标记单个 task 为 preempt_requested。
+        """给单个 task 插一条补充，没有正文的是软打断。
 
         适配器按自己会话的 running_tasks 选目标，不带 caller_task_id。engine 替模型打断时带上发起任务，
         目标不在它的会话家族里、或不是能插话的节点任务，都和不存在一样回 404。
@@ -837,13 +837,13 @@ def create_app(
 
     @app.get("/v1/tasks/{task_id}/preempted")
     def task_preempted(task_id: str) -> dict[str, Any]:
-        """Engine 查询：task 是否被请求 preempt。"""
+        """Engine 查询：task 有没有还没取走的补充。"""
         st: SupervisorState = app.state.state
         return st.is_task_preempted(task_id)
 
     @app.post("/v1/tasks/{task_id}/preempt_consumed")
     async def task_preempt_consumed(task_id: str, request: Request) -> dict[str, Any]:
-        """Engine 读取完 preempt message 后调用，清空 message 防止重复注入。"""
+        """Engine 把补充写进对话之后调用，带上读到的 revision：那条及之前的取走，之后新到的留着。"""
         raw = await request.body()
         try:
             body = json.loads(raw) if raw.strip() else {}

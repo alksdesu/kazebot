@@ -27,6 +27,7 @@ from . import (
     child_retention,
     continuation,
     dispatch_limits,
+    preempt_notes,
     session_reuse,
     stopped_batch,
     turn_notes,
@@ -2127,8 +2128,7 @@ class TaskRouterMixin:
             }, action_type="preempted")
         else:
             async_dispatches.settle_locked(self, task)
-
-        # 不输出给用户，不注入 inbound
+            preempt_notes.hand_over_locked(self, task)
 
     # ------------------------------------------------------------------ #
     #  finish / ask / fail
@@ -2154,8 +2154,8 @@ class TaskRouterMixin:
         plan = auto_continue.plan_locked(self, task, result, action_type)
         delivered = auto_continue.with_note(result, plan.note) if plan is not None else result
         self._resume_caller_or_output_locked(task, resume_data, delivered, action_type=action_type)
-        if plan is not None and plan.go:
-            auto_continue.start_locked(self, task, plan)
+        successor = auto_continue.start_locked(self, task, plan) if plan is not None and plan.go else None
+        preempt_notes.hand_over_locked(self, task, successor)
 
 
     def _route_fail_locked(self, task: Task, action: dict[str, Any]) -> None:
@@ -2170,6 +2170,7 @@ class TaskRouterMixin:
             {"text": "", OUTBOUND_NO_REPLY: True} if turn_notes.silent_failure(task)
             else {"text": turn_notes.failure_reply(task, action)}
         ))
+        preempt_notes.hand_over_locked(self, task)
 
     # ------------------------------------------------------------------ #
     #  子任务结算：唤醒在等它的调用方

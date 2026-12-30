@@ -309,7 +309,7 @@ class TestGroupIsolation:
 
         assert state.resolve_family_task(bob.task_id, alice.task_id) == {"found": False, "reason": "not_found"}
         assert state.preempt_task(alice.task_id, "改成英文", caller_task_id=bob.task_id) is False
-        assert not alice.preempt_requested
+        assert not alice.preempt_queue
 
     def test_the_same_member_and_an_admin_can_steer_it(self, state: SupervisorState) -> None:
         session_id = _session(state)
@@ -320,7 +320,7 @@ class TestGroupIsolation:
         assert state.resolve_family_task(again.task_id, alice.task_id)["task_id"] == alice.task_id
         assert state.preempt_task(alice.task_id, "改成英文", caller_task_id=again.task_id) is True
         assert state.preempt_task(alice.task_id, "再短一点", caller_task_id=admin.task_id) is True
-        assert alice.preempt_message == "再短一点"
+        assert [note.message for note in alice.preempt_queue] == ["改成英文", "再短一点"]
 
     def test_a_child_of_someone_elses_round_is_theirs_too(self, state: SupervisorState) -> None:
         session_id = _session(state)

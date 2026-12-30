@@ -155,7 +155,11 @@ def _call(app: Any, method: str, url: str, **kwargs: Any) -> httpx.Response:
 
 
 def _untouched(task: Task) -> bool:
-    return not task.preempt_requested and task.preempt_revision == 0 and task.preempt_message == ""
+    return not task.preempt_queue and task.preempt_revision == 0
+
+
+def _queued(task: Task) -> list[str]:
+    return [note.message for note in task.preempt_queue]
 
 
 class TestByNodeName:
@@ -560,7 +564,7 @@ class TestPreemptEndpoint:
         )
 
         assert response.status_code == 200, response.text
-        assert bob.preempt_requested and bob.preempt_message == "focus"
+        assert _queued(bob) == ["focus"]
 
     def test_a_target_outside_the_family_is_refused_like_a_missing_one(
         self, state: SupervisorState, tmp_path: Path,
@@ -615,7 +619,7 @@ class TestPreemptEndpoint:
         response = _call(_app(state, tmp_path), "POST", f"/v1/tasks/{entry.task_id}/preempt", json={"message": "more"})
 
         assert response.status_code == 200
-        assert entry.preempt_message == "more"
+        assert _queued(entry) == ["more"]
 
     def test_the_state_method_applies_the_same_check(self, state: SupervisorState) -> None:
         _sid, entry = _conversation(state)
@@ -626,7 +630,7 @@ class TestPreemptEndpoint:
         assert state.preempt_task(stranger.task_id, "hijack", caller_task_id=entry.task_id) is False
         assert _untouched(stranger)
         assert state.preempt_task(own.task_id, "steer", caller_task_id=entry.task_id) is True
-        assert own.preempt_message == "steer"
+        assert _queued(own) == ["steer"]
 
     def test_system_and_tool_tasks_of_the_family_are_refused_like_missing_ones(
         self, state: SupervisorState, tmp_path: Path,
@@ -669,7 +673,7 @@ class TestPreemptEndpoint:
         extractor = _inbound(state, session_id, entry_node_id="system.memory_extractor", _system_task=True)
 
         assert state.preempt_task(extractor.task_id, "more") is True
-        assert extractor.preempt_message == "more"
+        assert _queued(extractor) == ["more"]
 
 
 def _loop(http: httpx.AsyncClient, caller_task_id: str) -> SimpleNamespace:
@@ -711,7 +715,7 @@ class TestEngineTool:
         asyncio.run(run())
 
         assert results == [f"已向 task bob({bob.task_id[:8]}) 注入追加指令，子任务继续执行"]
-        assert bob.preempt_requested and bob.preempt_message == "focus on the second file"
+        assert _queued(bob) == ["focus on the second file"]
 
     def test_without_a_message_the_child_is_asked_to_stop(self, state: SupervisorState, tmp_path: Path) -> None:
         _sid, entry = _conversation(state)
@@ -720,7 +724,7 @@ class TestEngineTool:
         result = _engine_preempt(_app(state, tmp_path), entry, bob.task_id[:8], message="")
 
         assert result == f"已标记 task bob({bob.task_id[:8]}) 为 preempt，等待优雅退出"
-        assert bob.preempt_requested and bob.preempt_message == ""
+        assert _queued(bob) == [""]
 
     def test_another_conversations_task_is_left_alone(self, state: SupervisorState, tmp_path: Path) -> None:
         _sid, entry = _conversation(state)
