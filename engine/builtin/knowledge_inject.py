@@ -17,6 +17,7 @@ import yaml
 
 import config_layout
 from clonoth_runtime import SwitchValueError, get_int, parse_bool, switch_arg
+from engine.identity_links import Person, expand_aliases, load_persons, person_of
 from engine.memory_expiry import (
     EXPIRES_AT,
     EXPIRY_FORMS,
@@ -37,11 +38,17 @@ from engine.memory_namespace import (
     subject_namespace,
     task_memory_namespace,
 )
+from engine.memory_origin import ORIGIN_FIELD, clean_origin, origin_label, origin_platform, private_origin, task_origin
 from engine.memory_subjects import (
     is_enrolled as _subject_is_enrolled,
+    load_roster,
+    private_namespace_of,
+    private_partner,
     resolve_load_subjects,
 )
 from engine.node import Node
+from platforms.registry import find_platform
+from platforms.wording import name_with
 from toolbox._common import request_guard, resolve_under_allowed_roots
 from toolbox.context import ToolContext
 from toolbox.text_files import BOM
@@ -627,7 +634,7 @@ def _tool_memory_namespaces(ctx: ToolContext, subject: str = "") -> list[str]:
     ))
     # 本轮被注入档案的人也要能被寻址：模型看得见那些条目，却在不重复给 subject 时
     # 更新不到它们，那次更新会落进会话 namespace 再被读侧去重吃掉。
-    for hinted in resolve_load_subjects(ctx.workspace_root, getattr(ctx, "_memory_subjects", None)):
+    for hinted in _loadable_subjects(ctx.workspace_root, getattr(ctx, "_memory_subjects", None)):
         ns = subject_namespace(hinted)
         if ns and ns not in namespaces:
             namespaces.append(ns)
@@ -755,12 +762,23 @@ def load_memory_catalog(
                 "scan_depth": max(0, _as_int(entry.get("scan_depth"), _DEFAULT_SCAN_DEPTH)),
                 "node_ids": node_ids,
                 "source": str(entry.get("source", "")).strip(),
+                ORIGIN_FIELD: clean_origin(entry.get(ORIGIN_FIELD)),
                 "created_at": str(entry.get("created_at", "")).strip(),
                 "last_hit_at": str(entry.get("last_hit_at", "")).strip(),
             })
 
     _MemoryCache.put(workspace_root, items, memory_book=memory_book, generation=generation)
     return items
+
+
+def namespace_origin(workspace_root: Path, namespace: str) -> str:
+    """这个目录里的记忆共同的来源：记了来源的都出自同一处才算数，混着几处或一条都没记给空串。
+
+    整理任务跑在拿目录名当会话键的会话里，看不出渠道，它新并出来的条目照这个标。
+    """
+    origins = {entry.get(ORIGIN_FIELD) for entry in load_memory_catalog(workspace_root, memory_book=namespace)}
+    origins.discard("")
+    return origins.pop() if len(origins) == 1 else ""
 
 
 def build_memory_messages(
@@ -933,6 +951,7 @@ def normalize_memory_entries(
             "book": str(raw.get("book") or ""),
             "namespace": namespace,
             "source": str(raw.get("source") or ""),
+            ORIGIN_FIELD: str(raw.get(ORIGIN_FIELD) or ""),
             "subject": str(raw.get("subject") or ""),
             "created_at": str(raw.get("created_at") or ""),
             "updated_at": str(raw.get("updated_at") or ""),
@@ -1317,11 +1336,24 @@ def _render_skill_messages(
     return static_msgs, dynamic_msgs
 
 
+def _memory_heading(entry: dict[str, Any], here: str) -> str:
+    """条目标题。出自别的平台的在标题下注一行来源；当前平台记下的不注，只跑一个渠道的实例提示词一个字不变。"""
+    origin = entry.get(ORIGIN_FIELD)
+    label = origin_label(origin) if origin_platform(origin) != here else ""
+    return f"\n## {entry['id']}\n〔来源：{label}〕\n" if label else f"\n## {entry['id']}\n"
+
+
 def _render_memory_messages(
     constant_entries: list[dict[str, Any]],
     dynamic_entries: list[dict[str, Any]],
+    *,
+    here: str = "",
+    identity_notes: Iterable[str] = (),
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    """Render memory buckets using the legacy MEMORY tags."""
+    """Render memory buckets using the legacy MEMORY tags.
+
+    here 是当前会话所在的平台 id，identity_notes 是本轮要交代的「谁和谁是同一个人」。
+    """
     # Why: memories did not have an INDEX block and used different section
     # headers from skills. How: keep the old MEMORY renderer's exact tag names
     # and joins. Purpose: preserve prompt text for existing memory users.
@@ -1331,16 +1363,18 @@ def _render_memory_messages(
     if constant_entries:
         parts: list[str] = ["[MEMORY:CONSTANT]"]
         for entry in constant_entries:
-            parts.append(f"\n## {entry['id']}\n")
+            parts.append(_memory_heading(entry, here))
             parts.append(str(entry.get("content") or ""))
         parts.append("\n[/MEMORY:CONSTANT]")
         static_msgs.append({"role": "system", "content": "\n".join(parts), "_knowledge_source": "memory"})
 
     dynamic_parts: list[str] = []
-    if dynamic_entries:
+    notes = list(identity_notes)
+    if dynamic_entries or notes:
         dynamic_parts.append("[MEMORY:ACTIVE]")
+        dynamic_parts.extend(notes)
         for entry in dynamic_entries:
-            dynamic_parts.append(f"\n## {entry['id']}\n")
+            dynamic_parts.append(_memory_heading(entry, here))
             dynamic_parts.append(str(entry.get("content") or ""))
         dynamic_parts.append("\n[/MEMORY:ACTIVE]")
 
@@ -1366,6 +1400,8 @@ def build_knowledge_messages(
     memory_max_budget_chars: int = 0,
     knowledge_max_budget_chars: int = 0,
     memory_subjects: list[str] | None = None,
+    memory_here: str = "",
+    identity_notes: Iterable[str] = (),
 ) -> tuple[list[dict[str, str]], list[dict[str, str]], list[dict[str, str]], list[dict[str, str]]]:
     """Build skill and memory messages from already-normalized entries."""
     # Why: build_knowledge_context and legacy wrappers need the same pipeline.
@@ -1380,7 +1416,8 @@ def build_knowledge_messages(
         memory_mode=memory_mode,
         memory_allow=memory_allow,
     )
-    if not filtered_entries:
+    notes = list(identity_notes)
+    if not filtered_entries and not notes:
         return [], [], [], []
 
     buckets = _classify_and_match_entries(
@@ -1405,18 +1442,47 @@ def build_knowledge_messages(
     memory_static, memory_dynamic = _render_memory_messages(
         buckets["memory_constant"],
         buckets["memory_active"],
+        here=memory_here,
+        identity_notes=notes,
     )
     return skill_static, skill_dynamic, memory_static, memory_dynamic
+
+
+def _requested_subjects(task_context: dict[str, Any] | None) -> list[str]:
+    ctx = task_context if isinstance(task_context, dict) else {}
+    hints = ctx.get("memory_hints")
+    requested = hints.get("subjects") if isinstance(hints, dict) else None
+    return [str(item or "").strip() for item in requested] if isinstance(requested, (list, tuple)) else []
+
+
+def _loadable_subjects(workspace_root: Path, requested: Any) -> list[str]:
+    """要加载档案的人：点到名的，加上认成同一个人的其余身份，只留有档案的。"""
+    names = [str(item or "").strip() for item in requested] if isinstance(requested, (list, tuple, set)) else []
+    return resolve_load_subjects(workspace_root, expand_aliases(workspace_root, names))
 
 
 def _turn_memory_subjects(
     workspace_root: Path, task_context: dict[str, Any] | None,
 ) -> list[str]:
-    """本轮涉及的、有档案的人，保持适配层给出的顺序（发起人在最前）。"""
-    ctx = task_context if isinstance(task_context, dict) else {}
-    hints = ctx.get("memory_hints")
-    requested = hints.get("subjects") if isinstance(hints, dict) else None
-    return resolve_load_subjects(workspace_root, requested)
+    """本轮涉及的、有档案的人，保持适配层给出的顺序（发起人在最前），同一个人的其余身份紧跟在后。"""
+    return _loadable_subjects(workspace_root, _requested_subjects(task_context))
+
+
+def _identity_note(person: Person) -> str:
+    def named(alias: str) -> str:
+        platform = find_platform(person.platform_of(alias))
+        return f"{alias}（{platform.short_name}）" if platform is not None else alias
+
+    names = [named(alias) for alias in person.aliases]
+    return name_with("、".join(names[:-1]) + "和" + names[-1], "是同一个人在不同渠道上的身份。")
+
+
+def _identity_notes(workspace_root: Path, task_context: dict[str, Any] | None) -> list[str]:
+    """本轮点到名的人里，谁和谁其实是同一个人。各渠道的档案写的是各自的别名，不交代的话模型会当成两个人。"""
+    requested = set(_requested_subjects(task_context))
+    if not requested:
+        return []
+    return [_identity_note(person) for person in load_persons(workspace_root) if requested & set(person.aliases)]
 
 
 def _load_subject_memory_entries(
@@ -1432,6 +1498,7 @@ def _load_subject_memory_entries(
     if not subjects:
         return []
 
+    persons = load_persons(workspace_root)
     entries: list[dict[str, Any]] = []
     for subject in subjects:
         namespace = subject_namespace(subject)
@@ -1442,8 +1509,11 @@ def _load_subject_memory_entries(
             always_active=True,
             namespace=namespace,
         )
+        # 别名是各平台自己发的：没记来源的旧条目，出处就是这个别名所在的平台。
+        home = next((person.platform_of(subject) for person in persons if subject in person.aliases), "")
         for entry in loaded:
             entry["subject"] = subject
+            entry[ORIGIN_FIELD] = entry[ORIGIN_FIELD] or home
         entries.extend(loaded)
     return entries
 
@@ -1461,6 +1531,37 @@ def _namespace_memory_entries(
     return normalize_memory_entries(
         load_memory_catalog(workspace_root, memory_book=namespace), namespace=namespace,
     )
+
+
+def _linked_private_entries(
+    workspace_root: Path, node: Node, task_context: dict[str, Any] | None, own_entries: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """私聊时，同一个人在别的渠道上和 bot 私聊攒下的记忆。
+
+    只在私聊里给：私聊里说的话不该因为认了人就带进群。只读，记忆工具够不着别的渠道的目录；
+    和本会话撞了 (book, id) 的留本会话那条。
+    """
+    try:
+        namespace = _context_memory_namespace(node, task_context)
+    except InvalidMemoryNamespace:
+        return []
+    roster = load_roster(workspace_root)
+    partner = private_partner(roster, namespace)
+    person = person_of(workspace_root, partner) if partner else None
+    if person is None:
+        return []
+    own = {(str(entry.get("book") or ""), str(entry.get("id") or "")) for entry in own_entries}
+    entries: list[dict[str, Any]] = []
+    for member in person.others(partner):
+        linked = private_namespace_of(roster.get(member.alias))
+        if not linked or linked == namespace:
+            continue
+        for entry in normalize_memory_entries(load_memory_catalog(workspace_root, memory_book=linked), namespace=linked):
+            if (entry["book"], entry["id"]) in own:
+                continue
+            entry[ORIGIN_FIELD] = entry[ORIGIN_FIELD] or private_origin(member.platform)
+            entries.append(entry)
+    return entries
 
 
 def _merge_subject_archives(
@@ -1502,8 +1603,10 @@ def build_knowledge_context(
     safe_runtime_cfg = runtime_cfg or {}
 
     entries = normalize_skill_entries(load_skill_catalog(workspace_root))
+    conversation_entries = _namespace_memory_entries(workspace_root, node, task_context)
+    conversation_entries.extend(_linked_private_entries(workspace_root, node, task_context, conversation_entries))
     entries.extend(_merge_subject_archives(
-        _namespace_memory_entries(workspace_root, node, task_context),
+        conversation_entries,
         _load_subject_memory_entries(workspace_root, task_context),
     ))
 
@@ -1522,6 +1625,8 @@ def build_knowledge_context(
         memory_max_budget_chars=get_int(safe_runtime_cfg, "memory.max_budget_chars", 0, min_value=0),
         knowledge_max_budget_chars=get_int(safe_runtime_cfg, "knowledge.max_budget_chars", 0, min_value=0),
         memory_subjects=_turn_memory_subjects(workspace_root, task_context),
+        memory_here=origin_platform(task_origin(task_context)),
+        identity_notes=_identity_notes(workspace_root, task_context),
     )
 
 
@@ -1993,6 +2098,10 @@ def _save_memory_locked(
 
     entries = data["entries"]
     found = found_index >= 0
+    # 来源是头一回记下它的渠道，之后在哪个渠道改都不换；模型传不进来，也改不了。
+    origin = clean_origin(entries[found_index].get(ORIGIN_FIELD) if found else getattr(ctx, "_memory_origin", ""))
+    if origin:
+        new_entry[ORIGIN_FIELD] = origin
     if found:
         old = entries[found_index]
         # 手工记忆对工具只读。挡在这里而不只挡 delete：整条覆盖 content、或者一个

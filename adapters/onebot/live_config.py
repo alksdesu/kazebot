@@ -24,9 +24,10 @@ from adapters._shared.live_config import (
     LiveKey,
     coerce_bool,
     float_in,
-    grant_for,
+    grant_keys,
     int_in,
 )
+from adapters._shared.trigger_policy import strippable_prefixes
 from .config import (
     CLONOTH_WORKSPACE,
     GROUP_TRIGGER_MODES,
@@ -141,20 +142,8 @@ LIVE_KEYS: tuple[LiveKey, ...] = (
         note="空列表 = 管理命令全部不可用，审批一律自动拒绝",
         ui=id_list("管理员 QQ", empty="名单为空", placeholder="输入 QQ 号，回车添加"),
     ),
-    # 逐项能力档位。默认全是 admin，也就是升级前的行为：只有上面那份名单说了算。
-    # 控制台按 bot 公布的能力清单画这一块，档位键自己不带控件。
-    *(
-        LiveKey(
-            f"grant_{cap.key}", f"permissions.capabilities.{cap.key}",
-            grant_for(cap.key), cap.default,
-            note=(
-                "群主/群管拿到后只能作用于自己那个群"
-                if cap.group_scoped
-                else "影响面超出单个群，只能给管理员名单"
-            ),
-        )
-        for cap in capability.CAPABILITIES
-    ),
+    # 默认全是 admin，也就是升级前的行为：只有上面那份名单说了算。
+    *grant_keys(),
     # 触发
     adopt("group_trigger", env=("ONEBOT_GROUP_TRIGGER",)),
     adopt("trigger_prefixes", env=("ONEBOT_TRIGGER_PREFIXES",)),
@@ -387,16 +376,9 @@ LIVE_KEYS: tuple[LiveKey, ...] = (
     ),
 )
 
-# / 与 ／ 只参与触发判定不参与剥离：/draw、/nai 等命令正则要求字面斜杠，剥掉会失配，
-# 且群里贴 /www/wwwroot/... 这类绝对路径时正文会被静默改写。
-_UNSTRIPPABLE_PREFIXES = frozenset({"/", "／"})
-
-
 def _derived(values: dict[str, Any]) -> None:
     """从已解析的键推出来的值。放进同一份快照，call site 不必自己算。"""
-    values["trigger_prefixes_strippable"] = tuple(
-        p for p in values["trigger_prefixes"] if p not in _UNSTRIPPABLE_PREFIXES
-    )
+    values["trigger_prefixes_strippable"] = strippable_prefixes(values["trigger_prefixes"])
     values["group_trigger_is_known"] = values["group_trigger"] in GROUP_TRIGGER_MODES
 
 

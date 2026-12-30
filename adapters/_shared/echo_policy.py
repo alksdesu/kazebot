@@ -5,11 +5,14 @@
 from __future__ import annotations
 
 import re
+from collections import deque
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Deque, Hashable, Iterable
 
 # 命令必须以 / 开头，跟着复读等于替别人把命令又发一遍。
 _COMMAND_PREFIXES = ("/", "／")
+# 一个会话里留着比对的最近几条。
+_KEPT_PER_CONVERSATION = 12
 
 
 @dataclass(frozen=True)
@@ -71,3 +74,35 @@ def detect_echo(
     if len(senders) < threshold:
         return ""
     return key
+
+
+class EchoBook:
+    """各会话最近几条能跟的话，和上一次跟的是哪句。"""
+
+    def __init__(self) -> None:
+        self._recent: dict[Hashable, Deque[EchoEntry]] = {}
+        self._last: dict[Hashable, tuple[str, float]] = {}
+
+    def heard(
+        self, conversation: Hashable, key: str, sender_id: str, *,
+        now: float, threshold: int, window_sec: float, cooldown_sec: float,
+    ) -> str:
+        """记下一条，返回现在该不该跟：该跟给那条的指纹，不该给空串。"""
+        recent = self._recent.setdefault(conversation, deque(maxlen=_KEPT_PER_CONVERSATION))
+        recent.append(EchoEntry(key, sender_id, now))
+        last_key, last_at = self._last.get(conversation, ("", 0.0))
+        if now - last_at < cooldown_sec:
+            return ""
+        return detect_echo(recent, threshold=threshold, now=now, max_age_seconds=window_sec, already_echoed=last_key)
+
+    def echoed(self, conversation: Hashable, key: str, now: float) -> None:
+        """跟出去了：记下来，同一句不再跟第二遍，冷却从这一刻算。"""
+        self._last[conversation] = (key, now)
+
+    def forget(self, conversation: Hashable) -> None:
+        self._recent.pop(conversation, None)
+        self._last.pop(conversation, None)
+
+    def clear(self) -> None:
+        self._recent.clear()
+        self._last.clear()

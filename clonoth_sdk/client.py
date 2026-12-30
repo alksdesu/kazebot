@@ -164,6 +164,21 @@ class ClonothClient:
         response.raise_for_status()
         return response.json()
 
+    async def issue_identity_code(self, *, alias: str, conversation_key: str) -> dict[str, Any]:
+        """替私聊里的这个人要一个跨渠道认人的一次性码，返回 code 和 expires_in（秒）。"""
+        return await self._identity_code("/v1/identity/codes", alias=alias, conversation_key=conversation_key)
+
+    async def redeem_identity_code(self, *, alias: str, conversation_key: str, code: str) -> dict[str, Any]:
+        """把私聊里这个人交回来的码拿去验，验过就和要码的那个身份认成同一个人。"""
+        return await self._identity_code(
+            "/v1/identity/codes/redeem", alias=alias, conversation_key=conversation_key, code=code,
+        )
+
+    async def _identity_code(self, path: str, **body: str) -> dict[str, Any]:
+        response = await self._http().post(f"{self._base_url}{path}", json=body)
+        response.raise_for_status()
+        return response.json()
+
     async def report_task_delivery(self, task_id: str, receipt: dict[str, Any]) -> None:
         response = await self._http().post(
             f"{self._base_url}/v1/tasks/{_path_id(task_id)}/deliveries", json=receipt, timeout=2,

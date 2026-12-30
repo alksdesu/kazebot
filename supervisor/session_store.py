@@ -512,6 +512,7 @@ def rekey_session_registry(path: Path, rekey: ConversationRekey, *, apply: bool)
 
     新键下原来就有活跃会话时源会话胜出，目标那条标成已重置：同一个键两条活跃会话，加载时谁赢
     取决于文件里的先后。老式派发的 agent: 会话键里嵌着父会话键，一并换掉。
+    换了平台的会话清掉记着的入口节点：不带入口节点的入站会照它跑，留着就是在新平台上跑旧平台的节点。
     """
     registry = _read_registry(path)
     if not registry or not rekey:
@@ -533,7 +534,7 @@ def _rekey_registry(registry: dict[str, Any], rekey: ConversationRekey) -> Rekey
             continue
         old, new, rewritten = found
         row["conversation_key"] = rewritten
-        rekey.rewrite(row, old, new, channels=("channel",))
+        rekey.rewrite(row, old, new, channels=("channel",), entry_nodes=("entry_node_id",))
         moved.add(session_id)
         if _is_active_root(row):
             claimed.add(rewritten)

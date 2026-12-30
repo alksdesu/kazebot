@@ -15,8 +15,9 @@ from typing import Any
 
 from clonoth_runtime import get_bool, parse_bool
 
+from .reply_stream import ReplyStream
 from .stream_buffer import _StreamBuffer
-from ..attachments import prepare_messages_for_llm, strip_image_blocks
+from ..attachments import describe_media_blocks, prepare_messages_for_llm, strip_image_blocks
 from ..compact import (
     DEFAULT_CHARS_PER_TOKEN,
     TOOL_RESULT_VIEW_CHARS,
@@ -269,11 +270,15 @@ async def provider_messages(
     workspace_root: Any,
     strip_images: bool,
 ) -> list[dict[str, Any]]:
-    """把请求视图转成某个 provider 能收的消息：格式转换、file:// 图片转 base64，模型不收图时剥掉图片。
+    """把请求视图转成某个 provider 能收的消息：格式转换、file:// 引用转 base64，模型不收图时剥掉图片，
+    请求格式不收音视频时把它们换成一行说明。
 
     读图、压缩和编码在线程里做，不占事件循环。
     """
     built = _build_messages_for_provider(view, formatter, provider)
+    # 在读盘之前换：不发的东西没必要整份读进来再编码。
+    if strip_images or not getattr(provider, "accepts_media", False):
+        built = describe_media_blocks(built)
     prepared = await asyncio.to_thread(prepare_messages_for_llm, built, workspace_root)
     return strip_image_blocks(prepared) if strip_images else prepared
 
@@ -476,6 +481,11 @@ async def _call_llm_with_retry(ls: _LoopState, step: int):
         if ls.use_stream:
             text_buf = _StreamBuffer(ls.rctx, ls.node.id, "text", request_id=request_id)
             think_buf = _StreamBuffer(ls.rctx, ls.node.id, "thinking", request_id=request_id)
+            reply_stream = ReplyStream(ls.rctx, ls.node.id, request_id=request_id)
+
+            async def _on_text(chunk: str) -> None:
+                await text_buf.push(chunk)
+                await reply_stream.on_text(chunk)
 
             async def _emit_tool_delta(payload: dict[str, Any]) -> None:
                 # supervisor 只认 emit_event，工具调用增量和正文、思考走同一条事件流
@@ -484,6 +494,7 @@ async def _call_llm_with_retry(ls: _LoopState, step: int):
                 event_payload.setdefault("task_id", ls.rctx.task_id)
                 event_payload.setdefault("llm_request_id", request_id)
                 await ls.rctx.emit_event("tool_call_delta", event_payload)
+                await reply_stream.on_tool_delta(event_payload)
 
             async def _close_stream_buffers() -> None:
                 await text_buf.flush()
@@ -500,7 +511,7 @@ async def _call_llm_with_retry(ls: _LoopState, step: int):
                 ls.provider.chat_stream(
                     messages=llm_messages,
                     tools=tools_arg,
-                    on_text=text_buf.push,
+                    on_text=_on_text,
                     on_thinking=think_buf.push,
                     on_tool_delta=_emit_tool_delta,
                 )
@@ -532,6 +543,7 @@ async def _call_llm_with_retry(ls: _LoopState, step: int):
                     return None
             await text_buf.flush()
             await think_buf.flush()
+            await reply_stream.close()
             # 各家 provider 都是思考在前正文在后：第一个思考 token 算开始，第一个正文 token 算结束
             if think_buf.flushed_any:
                 ls._reasoning_started_iso = think_buf.first_push_iso

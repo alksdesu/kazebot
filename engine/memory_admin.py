@@ -45,6 +45,7 @@ from engine.memory_namespace import (
     namespace_dirs,
     subject_from_namespace,
 )
+from engine.memory_origin import ORIGIN_FIELD
 
 logger = logging.getLogger(__name__)
 
@@ -272,6 +273,9 @@ def upsert_entry(
             entry[EXPIRES_AT] = expiry_text(expires)
         if found >= 0:
             old = entries[found]
+            # 在控制台改内容不换来源：它还是当初那个渠道记下的事。
+            if old.get(ORIGIN_FIELD):
+                entry[ORIGIN_FIELD] = old[ORIGIN_FIELD]
             entry["created_at"] = str(old.get("created_at") or "").strip() or now
             # 改过内容就归人管：自动条目一旦人工编辑过，不该再被 dream 悄悄改写或淘汰。
             entry["source"] = _MANUAL_SOURCE

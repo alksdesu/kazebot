@@ -1,6 +1,6 @@
 """控制台的实例清单：单实例部署必须什么都不显示，多开时几个实例靠这份共享文件互相看见。
 
-实例名是身份，一个实例只跑一个平台、登一个号；端口由平台描述声明，两套算法漂移会让新实例静默抢占旧实例的端口。
+实例名是身份，一个实例可以同时跑几个渠道、每个渠道登一个号；端口由平台描述声明，两套算法漂移会让新实例静默抢占旧实例的端口。
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from platforms.registry import register_platform, unregister_platform  # noqa: E
 from supervisor.instances import (  # noqa: E402
     MAX_INDEX,
     NoFreeIndex,
-    _platform_account,
+    _accounts,
     _stored,
     account_owner,
     account_owner_in,
@@ -38,6 +38,7 @@ from supervisor.instances import (  # noqa: E402
     ports_for,
     prefix_for,
     record_account,
+    record_platforms,
     remove_instance,
     save_instance,
     url_prefix,
@@ -224,8 +225,8 @@ instances:
 """)
     # idx 是后加的：根实例推得出是 0，带前缀的老条目推不出来，标 -1 交给端口探测。
     assert load_instances(tmp_path) == [
-        {"id": "rong", "label": "Rong", "path": "", "idx": 0, "platform": "qq", "account": "1000000001"},
-        {"id": "koki", "label": "koki", "path": "/i/koki", "idx": -1, "platform": "qq", "account": ""},
+        {"id": "rong", "label": "Rong", "path": "", "idx": 0, "accounts": {"qq": "1000000001"}},
+        {"id": "koki", "label": "koki", "path": "/i/koki", "idx": -1, "accounts": {"qq": ""}},
     ]
 
 
@@ -258,42 +259,52 @@ def test_env_overrides_the_file_location(tmp_path: Path, monkeypatch: pytest.Mon
     assert [row["id"] for row in load_instances(tmp_path)] == ["xiaoyu"]
 
 
-# ── 清单里的平台和账号 ─────────────────────
+# ── 清单里的渠道和账号 ─────────────────────
 
-def test_an_entry_says_which_platform_it_runs(tmp_path: Path) -> None:
-    _write(tmp_path, "instances:\n  - id: yu\n    path: /i/yu\n    idx: 1\n    platform: '  QQ  '\n    account: ' 1000000002 '\n")
+def test_an_entry_says_which_channels_it_runs(tmp_path: Path) -> None:
+    _write(tmp_path, "instances:\n  - id: yu\n    path: /i/yu\n    idx: 1\n    accounts: {'  QQ  ': ' 1000000002 ', feishu: cli_a1}\n")
     assert load_instances(tmp_path)[0] == {
-        "id": "yu", "label": "yu", "path": "/i/yu", "idx": 1, "platform": "qq", "account": "1000000002",
+        "id": "yu", "label": "yu", "path": "/i/yu", "idx": 1, "accounts": {"qq": "1000000002", "feishu": "cli_a1"},
     }
 
 
-def test_an_entry_without_a_platform_is_a_qq_one(tmp_path: Path) -> None:
+def test_the_channels_keep_the_order_they_were_written_in(tmp_path: Path) -> None:
+    # 控制台按这个先后排渠道，读一遍就换了位置的话每次刷新都在跳。
+    _write(tmp_path, "instances:\n  - id: yu\n    accounts: {telegram: '@yu', qq: '1000000002'}\n")
+    assert list(load_instances(tmp_path)[0]["accounts"]) == ["telegram", "qq"]
+
+
+def test_a_channel_nobody_logged_into_yet_is_still_listed(tmp_path: Path) -> None:
+    # 丢掉的话，一个声明了两个渠道、只登了一个的实例读回来就少跑一个。
+    _write(tmp_path, "instances:\n  - id: yu\n    accounts: {qq: '1000000002', feishu: ''}\n")
+    assert load_instances(tmp_path)[0]["accounts"] == {"qq": "1000000002", "feishu": ""}
+
+
+def test_an_entry_without_any_channel_is_a_qq_one(tmp_path: Path) -> None:
     # 改造前没有这个字段，那时能建出来的只有 QQ 实例。
     _write(tmp_path, "instances:\n  - id: yu\n    path: /i/yu\n")
-    assert load_instances(tmp_path)[0]["platform"] == "qq"
-    assert load_instances(tmp_path)[0]["account"] == ""
+    assert load_instances(tmp_path)[0]["accounts"] == {"qq": ""}
+
+
+def test_a_single_platform_entry_is_still_read(tmp_path: Path) -> None:
+    # 只能记一个平台时的写法：升级后头一次读到的清单全是这样。
+    _write(tmp_path, "instances:\n  - id: yu\n    path: /i/yu\n    idx: 1\n    platform: '  QQ  '\n    account: ' 1000000002 '\n")
+    assert load_instances(tmp_path)[0] == {
+        "id": "yu", "label": "yu", "path": "/i/yu", "idx": 1, "accounts": {"qq": "1000000002"},
+    }
 
 
 def test_an_account_without_a_platform_lands_on_the_default_one(tmp_path: Path) -> None:
     # 手改的清单只写了账号：读回来把号丢掉最坏，冲突检查从此看不见它。
     _write(tmp_path, "instances:\n  - id: yu\n    account: '1000000002'\n")
-    row = load_instances(tmp_path)[0]
-    assert (row["platform"], row["account"]) == ("qq", "1000000002")
-
-
-@pytest.mark.parametrize("legacy", ["uin: '1000000001'", "accounts: {qq: '1000000001'}", "accounts: {telegram: '@yu'}"])
-def test_a_bare_account_wins_over_the_old_writings(tmp_path: Path, legacy: str) -> None:
-    # 老字段是退回旧版时留的备份，不能反过来盖住手写的那个号。
-    _write(tmp_path, f"instances:\n  - id: yu\n    account: ' 1000000002 '\n    {legacy}\n")
-    row = load_instances(tmp_path)[0]
-    assert (row["platform"], row["account"]) == ("qq", "1000000002")
+    assert load_instances(tmp_path)[0]["accounts"] == {"qq": "1000000002"}
 
 
 def test_an_old_entry_is_a_qq_named_instance_logged_into_that_number(tmp_path: Path) -> None:
-    # 改造前一个实例就是一个 QQ 号，实例名也是它。
+    # 最早一个实例就是一个 QQ 号，实例名也是它。
     _write(tmp_path, "instances:\n  - uin: '1000000001'\n    label: 主号\n    path: ''\n")
     assert load_instances(tmp_path) == [
-        {"id": "1000000001", "label": "主号", "path": "", "idx": 0, "platform": "qq", "account": "1000000001"},
+        {"id": "1000000001", "label": "主号", "path": "", "idx": 0, "accounts": {"qq": "1000000001"}},
     ]
 
 
@@ -301,93 +312,82 @@ def test_an_old_entry_that_switched_numbers_says_so(tmp_path: Path) -> None:
     # 实例名还是当年那个号，但现在登的是别的号：写出来的那个说了算。
     _write(tmp_path, "instances:\n  - uin: '1000000001'\n    accounts: {qq: '1000000009'}\n")
     assert load_instances(tmp_path)[0] == {
-        "id": "1000000001", "label": "1000000001", "path": "", "idx": 0,
-        "platform": "qq", "account": "1000000009",
+        "id": "1000000001", "label": "1000000001", "path": "", "idx": 0, "accounts": {"qq": "1000000009"},
     }
 
 
-def test_a_declared_platform_wins_over_both_old_writings(tmp_path: Path) -> None:
-    # 新字段在，老字段就是退回旧版时留的备份，不能反过来盖住现在跑的那个。
+def test_the_channel_mapping_wins_over_every_older_writing(tmp_path: Path) -> None:
+    # 映射在，别的字段就是退回旧版时留的备份，不能反过来盖住现在跑的那几个。
     _write(tmp_path, """
 instances:
   - id: yu
     platform: telegram
     account: "@yu"
     uin: "1000000001"
-    accounts: {qq: "1000000001"}
+    accounts: {qq: "1000000002", feishu: cli_a1}
 """)
-    row = load_instances(tmp_path)[0]
-    assert (row["platform"], row["account"]) == ("telegram", "@yu")
-
-
-def test_an_old_multi_platform_entry_keeps_the_qq_number(tmp_path: Path) -> None:
-    # 改造前能同时挂几个平台的只有 QQ，剩下的是那会儿的遗留。
-    _write(tmp_path, "instances:\n  - id: yu\n    accounts: {telegram: '@yu', '  QQ  ': ' 1000000002 '}\n")
-    row = load_instances(tmp_path)[0]
-    assert (row["platform"], row["account"]) == ("qq", "1000000002")
-
-
-def test_an_old_entry_without_qq_keeps_the_first_platform(tmp_path: Path) -> None:
-    _write(tmp_path, "instances:\n  - id: yu\n    accounts: {telegram: '@yu', wechat: 'w-1'}\n")
-    row = load_instances(tmp_path)[0]
-    assert (row["platform"], row["account"]) == ("telegram", "@yu")
+    assert load_instances(tmp_path)[0]["accounts"] == {"qq": "1000000002", "feishu": "cli_a1"}
 
 
 @pytest.mark.parametrize("body", [
-    "accounts: {qq: ''}",
-    "accounts: {qq: null}",
+    "accounts: {}",
     "accounts: {'': '1000000002'}",
     "accounts: [qq, '1000000002']",
     "accounts: 1000000002",
     "account: '   '",
     "platform: '   '",
 ])
-def test_blank_and_malformed_accounts_are_dropped(tmp_path: Path, body: str) -> None:
+def test_a_mapping_that_names_no_channel_is_a_qq_instance(tmp_path: Path, body: str) -> None:
     _write(tmp_path, f"instances:\n  - id: xiaoyu\n    {body}\n")
-    row = load_instances(tmp_path)[0]
-    assert (row["platform"], row["account"]) == ("qq", "")
+    assert load_instances(tmp_path)[0]["accounts"] == {"qq": ""}
 
 
 @pytest.mark.parametrize("entry,expected", [
-    ({"platform": "  QQ  ", "account": " 1000000002 "}, ("qq", "1000000002")),
-    ({"platform": "telegram"}, ("telegram", "")),
-    ({"platform": "telegram", "account": None}, ("telegram", "")),
-    ({"account": " 1000000002 "}, ("qq", "1000000002")),
-    ({"account": "1000000002", "uin": "1000000001"}, ("qq", "1000000002")),
-    ({"account": "1000000002", "accounts": {"telegram": "@yu"}}, ("qq", "1000000002")),
-    ({"uin": "  1000000001  "}, ("qq", "1000000001")),
-    ({"uin": ""}, ("qq", "")),
-    ({"uin": None}, ("qq", "")),
-    ({}, ("qq", "")),
-    ({"accounts": {"qq": 0}}, ("qq", "")),
-    ({"accounts": {"qq": False}}, ("qq", "")),
-    ({"accounts": {None: "1000000002"}}, ("qq", "")),
-    ({"accounts": [("qq", "1000000002")]}, ("qq", "")),
-    # 老 uin 只在没有别的说法时才算数，映射里写出来的那个盖在它上面。
-    ({"uin": "1000000001", "accounts": {"qq": "   "}}, ("qq", "1000000001")),
-    ({"uin": "1000000001", "accounts": {"telegram": "@yu"}}, ("telegram", "@yu")),
+    ({"accounts": {"  QQ  ": " 1000000002 ", "Feishu": " cli_a1 "}}, {"qq": "1000000002", "feishu": "cli_a1"}),
+    ({"accounts": {"qq": 0}}, {"qq": ""}),
+    ({"accounts": {"qq": False}}, {"qq": ""}),
+    ({"accounts": {"qq": None, "feishu": "cli_a1"}}, {"qq": "", "feishu": "cli_a1"}),
+    # 同一个平台洗完撞了名，认先写的那个。
+    ({"accounts": {"qq": "1000000001", " QQ ": "1000000002"}}, {"qq": "1000000001"}),
+    ({"accounts": {None: "1000000002"}}, {"qq": ""}),
+    ({"accounts": [("qq", "1000000002")]}, {"qq": ""}),
+    ({"platform": "  QQ  ", "account": " 1000000002 "}, {"qq": "1000000002"}),
+    ({"platform": "telegram"}, {"telegram": ""}),
+    ({"platform": "telegram", "account": None}, {"telegram": ""}),
+    ({"account": " 1000000002 "}, {"qq": "1000000002"}),
+    ({"account": "1000000002", "uin": "1000000001"}, {"qq": "1000000002"}),
+    ({"account": "1000000002", "accounts": {"telegram": "@yu"}}, {"telegram": "@yu"}),
+    ({"uin": "  1000000001  "}, {"qq": "1000000001"}),
+    ({"uin": ""}, {"qq": ""}),
+    ({"uin": None}, {"qq": ""}),
+    ({}, {"qq": ""}),
+    # 映射里点了名的渠道就是全部：号空着是还没登，不拿 uin 那个老备份去填。
+    ({"uin": "1000000001", "accounts": {"qq": "   "}}, {"qq": ""}),
+    ({"uin": "1000000001", "accounts": {"telegram": "@yu"}}, {"telegram": "@yu"}),
 ])
-def test_reading_a_platform_and_account_cleans_both(
-    entry: dict[str, Any], expected: tuple[str, str],
+def test_reading_the_channels_cleans_names_and_accounts(
+    entry: dict[str, Any], expected: dict[str, str],
 ) -> None:
-    assert _platform_account(entry) == expected
+    assert _accounts(entry) == expected
 
 
 def test_a_qq_row_also_lands_as_a_uin(tmp_path: Path) -> None:
-    # 退回改造前的版本时那边只认 uin，没有它整条会被丢掉，这个实例从清单上消失。
-    save_instance(tmp_path, instance_id="rong", label="主号", idx=0, platform="qq", account="1000000001")
+    # 退回只认 uin 的老版本时，没有它整条会被丢掉，这个实例从清单上消失。
+    save_instance(tmp_path, instance_id="rong", label="主号", idx=0, accounts={"qq": "1000000001"})
     assert "uin: '1000000001'" in instances_file(tmp_path).read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("row,expected", [
-    ({"platform": "qq", "account": "1000000001"}, "1000000001"),
-    ({"platform": "qq", "account": ""}, None),
-    ({"platform": "telegram", "account": "@yu"}, None),
+@pytest.mark.parametrize("accounts,expected", [
+    ({"qq": "1000000001"}, "1000000001"),
+    ({"feishu": "cli_a1", "qq": "1000000001"}, "1000000001"),
+    ({"qq": ""}, None),
+    ({"telegram": "@yu"}, None),
 ])
-def test_only_a_logged_in_qq_row_carries_a_uin(row: dict[str, Any], expected: str | None) -> None:
-    stored = _stored({"id": "yu", "label": "yu", "path": "/i/yu", "idx": 1, **row})
+def test_only_a_logged_in_qq_row_carries_a_uin(accounts: dict[str, str], expected: str | None) -> None:
+    stored = _stored({"id": "yu", "label": "yu", "path": "/i/yu", "idx": 1, "accounts": accounts})
     assert stored.get("uin") == expected
-    assert list(stored)[:6] == ["id", "label", "path", "idx", "platform", "account"]
+    assert list(stored)[:5] == ["id", "label", "path", "idx", "accounts"]
+    assert stored["accounts"] == accounts
 
 
 # ── 账号归属 ───────────────────────────────
@@ -569,19 +569,36 @@ instances:
   - id: rong
     label: 主号
     path: ""
-    platform: qq
-    account: "1000000001"
+    accounts: {qq: "1000000001"}
   - id: koki
     label: 小号
     path: /i/koki
-    platform: telegram
-    account: "1000000001"
+    accounts: {telegram: "1000000001"}
 """)
     rows = load_instances(tmp_path)
     for platform_id, expected in (("qq", "rong"), ("telegram", "koki")):
         owner = account_owner_in(rows, platform_id, "1000000001")
         assert owner is not None and owner["id"] == expected
     assert account_owner_in(rows, "wechat", "1000000001") is None
+
+
+def test_every_channel_of_an_instance_is_checked(tmp_path: Path) -> None:
+    # 同一个飞书应用连在两个实例上，事件会被随机分给其中一个，两边都收不全。
+    _write(tmp_path, """
+instances:
+  - id: rong
+    path: ""
+    accounts: {qq: "1000000001", feishu: cli_a1}
+  - id: koki
+    path: /i/koki
+    accounts: {qq: "1000000002", feishu: ""}
+""")
+    rows = load_instances(tmp_path)
+    owner = account_owner_in(rows, "feishu", "cli_a1", prefix="/i/koki")
+    assert owner is not None and owner["id"] == "rong"
+    assert account_owner_in(rows, "feishu", "cli_a1", prefix="") is None
+    # 还没登的渠道账号是空串，不能被一个空查询认成归它管。
+    assert account_owner_in(rows, "feishu", "") is None
 
 
 # ── 清单写入 ───────────────────────────────
@@ -600,50 +617,71 @@ def test_saving_the_same_name_twice_rewrites_instead_of_duplicating(tmp_path: Pa
 
 def test_saving_defaults_to_a_qq_instance_with_nobody_logged_in(tmp_path: Path) -> None:
     rows = save_instance(tmp_path, instance_id="rong", label="主号", idx=0)
-    assert (rows[0]["platform"], rows[0]["account"]) == ("qq", "")
+    assert rows[0]["accounts"] == {"qq": ""}
     assert load_instances(tmp_path)[0] == rows[0]
+
+
+def test_saving_several_channels_keeps_their_order(tmp_path: Path) -> None:
+    rows = save_instance(
+        tmp_path, instance_id="rong", label="主号", idx=0, accounts={"feishu": "cli_a1", "qq": "1000000001"},
+    )
+    assert list(rows[0]["accounts"].items()) == [("feishu", "cli_a1"), ("qq", "1000000001")]
+    assert list(load_instances(tmp_path)[0]["accounts"].items()) == [("feishu", "cli_a1"), ("qq", "1000000001")]
 
 
 def test_saving_keeps_the_account_already_on_record(tmp_path: Path) -> None:
     # 重存一遍不该把控制台切过的号抹掉。
-    save_instance(tmp_path, instance_id="rong", label="主号", idx=0, platform="qq", account="1000000001")
-    rows = save_instance(tmp_path, instance_id="rong", label="主号", idx=0, platform="qq")
-    assert rows[0]["account"] == "1000000001"
+    save_instance(tmp_path, instance_id="rong", label="主号", idx=0, accounts={"qq": "1000000001"})
+    rows = save_instance(tmp_path, instance_id="rong", label="主号", idx=0, accounts={"qq": ""})
+    assert rows[0]["accounts"] == {"qq": "1000000001"}
 
 
-def test_switching_platform_drops_the_account_from_the_old_one(tmp_path: Path) -> None:
-    # 留着的话，QQ 号会挂在一个跑 Telegram 的实例名下，冲突检查从此按错的平台拦人。
-    save_instance(tmp_path, instance_id="rong", label="主号", idx=0, platform="qq", account="1000000001")
-    rows = save_instance(tmp_path, instance_id="rong", label="主号", idx=0, platform="telegram")
-    assert (rows[0]["platform"], rows[0]["account"]) == ("telegram", "")
+def test_saving_another_channel_beside_it_keeps_the_account_on_record(tmp_path: Path) -> None:
+    save_instance(tmp_path, instance_id="rong", label="主号", idx=0, accounts={"qq": "1000000001"})
+    rows = save_instance(tmp_path, instance_id="rong", label="主号", idx=0, accounts={"qq": "", "feishu": "cli_a1"})
+    assert rows[0]["accounts"] == {"qq": "1000000001", "feishu": "cli_a1"}
+
+
+def test_a_channel_left_out_drops_its_account(tmp_path: Path) -> None:
+    # 留着的话，QQ 号会挂在一个不跑 QQ 的实例名下，冲突检查从此拦着别的实例登这个号。
+    save_instance(tmp_path, instance_id="rong", label="主号", idx=0, accounts={"qq": "1000000001"})
+    rows = save_instance(tmp_path, instance_id="rong", label="主号", idx=0, accounts={"telegram": ""})
+    assert rows[0]["accounts"] == {"telegram": ""}
     assert load_instances(tmp_path)[0] == rows[0]
+    assert "uin" not in instances_file(tmp_path).read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("platform,expected", [("  QQ  ", "qq"), ("", "qq"), ("   ", "qq"), (None, "qq")])
-def test_saving_cleans_the_platform_id(tmp_path: Path, platform: object, expected: str) -> None:
-    rows = save_instance(tmp_path, instance_id="rong", label="主号", idx=0, platform=platform)
-    assert rows[0]["platform"] == expected
-    assert load_instances(tmp_path)[0]["platform"] == expected
+@pytest.mark.parametrize("accounts,expected", [
+    ({"  QQ  ": ""}, {"qq": ""}),
+    ({"": ""}, {"qq": ""}),
+    ({"   ": "1000000001"}, {"qq": ""}),
+    ({}, {"qq": ""}),
+    (None, {"qq": ""}),
+])
+def test_saving_cleans_the_platform_ids(tmp_path: Path, accounts: Any, expected: dict[str, str]) -> None:
+    rows = save_instance(tmp_path, instance_id="rong", label="主号", idx=0, accounts=accounts)
+    assert rows[0]["accounts"] == expected
+    assert load_instances(tmp_path)[0]["accounts"] == expected
 
 
 @pytest.mark.parametrize("account", ["", "   ", "\t\n", None])
 def test_saving_never_writes_an_account_that_would_vanish_on_read(tmp_path: Path, account: object) -> None:
     # 写进去读不出来最坏：调用方以为记上了，冲突检查却看不见这个号。
-    rows = save_instance(tmp_path, instance_id="rong", label="主号", idx=0, account=account)
-    assert rows[0]["account"] == ""
-    assert load_instances(tmp_path)[0]["account"] == ""
+    rows = save_instance(tmp_path, instance_id="rong", label="主号", idx=0, accounts={"qq": account})
+    assert rows[0]["accounts"] == {"qq": ""}
+    assert load_instances(tmp_path)[0]["accounts"] == {"qq": ""}
 
 
 def test_saving_cleans_the_account_it_does_write(tmp_path: Path) -> None:
-    rows = save_instance(tmp_path, instance_id="rong", label="主号", idx=0, account=" 1000000001 ")
-    assert rows[0]["account"] == "1000000001"
-    assert load_instances(tmp_path)[0]["account"] == "1000000001"
+    rows = save_instance(tmp_path, instance_id="rong", label="主号", idx=0, accounts={"qq": " 1000000001 "})
+    assert rows[0]["accounts"] == {"qq": "1000000001"}
+    assert load_instances(tmp_path)[0]["accounts"] == {"qq": "1000000001"}
 
 
 def test_a_dirty_new_account_does_not_wipe_the_one_on_record(tmp_path: Path) -> None:
-    save_instance(tmp_path, instance_id="rong", label="主号", idx=0, account="1000000001")
-    rows = save_instance(tmp_path, instance_id="rong", label="主号", idx=0, account="   ")
-    assert rows[0]["account"] == "1000000001"
+    save_instance(tmp_path, instance_id="rong", label="主号", idx=0, accounts={"qq": "1000000001"})
+    rows = save_instance(tmp_path, instance_id="rong", label="主号", idx=0, accounts={"qq": "   "})
+    assert rows[0]["accounts"] == {"qq": "1000000001"}
 
 
 @pytest.mark.parametrize("label", ["", "   ", "\t\n", None])
@@ -688,7 +726,7 @@ def test_the_whole_range_is_written_and_read_back_unchanged(tmp_path: Path, idx:
 def test_a_refused_save_does_not_touch_the_roster_it_found(
     tmp_path: Path, instance_id: object, idx: object,
 ) -> None:
-    save_instance(tmp_path, instance_id="koki", label="小号", idx=1, account="1000000002")
+    save_instance(tmp_path, instance_id="koki", label="小号", idx=1, accounts={"qq": "1000000002"})
     path = instances_file(tmp_path)
     before = path.read_bytes()
 
@@ -703,14 +741,14 @@ def test_a_padded_name_is_cleaned_before_it_lands(tmp_path: Path) -> None:
     assert rows[0]["id"] == "rong" and rows[0]["path"] == "/i/rong"
     assert load_instances(tmp_path)[0] == rows[0]
     assert record_account(tmp_path, prefix="/i/rong", platform_id="qq", account="1000000001") is True
-    assert load_instances(tmp_path)[0]["account"] == "1000000001"
+    assert load_instances(tmp_path)[0]["accounts"] == {"qq": "1000000001"}
 
 
 def test_a_padded_name_is_the_same_instance(tmp_path: Path) -> None:
-    save_instance(tmp_path, instance_id="  rong  ", label="旧", idx=1, account="1000000001")
+    save_instance(tmp_path, instance_id="  rong  ", label="旧", idx=1, accounts={"qq": "1000000001"})
     rows = save_instance(tmp_path, instance_id="rong", label="新", idx=1)
     assert [(row["id"], row["path"], row["label"]) for row in rows] == [("rong", "/i/rong", "新")]
-    assert rows[0]["account"] == "1000000001"
+    assert rows[0]["accounts"] == {"qq": "1000000001"}
 
 
 # ── 记下换上的号 ───────────────────────────
@@ -721,28 +759,26 @@ def test_recording_writes_the_new_account_onto_this_instance(tmp_path: Path) -> 
 
     assert record_account(tmp_path, prefix="/i/koki", platform_id="qq", account="1000000002") is True
 
-    rows = {row["id"]: (row["platform"], row["account"]) for row in load_instances(tmp_path)}
-    assert rows == {"rong": ("qq", ""), "koki": ("qq", "1000000002")}
+    rows = {row["id"]: row["accounts"] for row in load_instances(tmp_path)}
+    assert rows == {"rong": {"qq": ""}, "koki": {"qq": "1000000002"}}
 
 
-def test_recording_moves_the_row_onto_the_platform_it_reports(tmp_path: Path) -> None:
-    # 清单里的平台是建实例时声明的，实际在跑的那个才作数，不然冲突检查按错的平台拦人。
-    save_instance(tmp_path, instance_id="koki", label="小号", idx=1, platform="qq", account="1000000002")
-    assert record_account(tmp_path, prefix="/i/koki", platform_id="  Telegram ", account=" @koki ") is True
-    row = load_instances(tmp_path)[0]
-    assert (row["platform"], row["account"]) == ("telegram", "@koki")
-    # 号搬走了，退回旧版用的 uin 不能留在原地。
-    assert "uin" not in instances_file(tmp_path).read_text(encoding="utf-8")
+def test_recording_on_one_channel_leaves_the_others_alone(tmp_path: Path) -> None:
+    save_instance(tmp_path, instance_id="koki", label="小号", idx=1, accounts={"qq": "1000000002", "feishu": ""})
+    assert record_account(tmp_path, prefix="/i/koki", platform_id="  Feishu ", account=" cli_a1 ") is True
+    assert load_instances(tmp_path)[0]["accounts"] == {"qq": "1000000002", "feishu": "cli_a1"}
+    assert "uin: '1000000002'" in instances_file(tmp_path).read_text(encoding="utf-8")
 
 
-def test_recording_the_same_account_on_another_platform_still_rewrites(tmp_path: Path) -> None:
-    save_instance(tmp_path, instance_id="koki", label="小号", idx=1, platform="qq", account="1000000002")
+def test_recording_on_a_channel_the_roster_did_not_know_adds_it(tmp_path: Path) -> None:
+    # 清单里的渠道是建实例时声明的，之后才加的渠道登上号也得记得进来，不然拦不住别的实例登同一个号。
+    save_instance(tmp_path, instance_id="koki", label="小号", idx=1, accounts={"qq": "1000000002"})
     assert record_account(tmp_path, prefix="/i/koki", platform_id="telegram", account="1000000002") is True
-    assert load_instances(tmp_path)[0]["platform"] == "telegram"
+    assert load_instances(tmp_path)[0]["accounts"] == {"qq": "1000000002", "telegram": "1000000002"}
 
 
 def test_recording_the_same_account_again_does_not_rewrite(tmp_path: Path) -> None:
-    save_instance(tmp_path, instance_id="koki", label="小号", idx=1, account="1000000002")
+    save_instance(tmp_path, instance_id="koki", label="小号", idx=1, accounts={"qq": "1000000002"})
     path = instances_file(tmp_path)
     before = path.read_text(encoding="utf-8")
 
@@ -757,7 +793,7 @@ def test_recording_finds_this_instance_however_the_prefix_is_written(tmp_path: P
     save_instance(tmp_path, instance_id="koki", label="小号", idx=1)
 
     assert record_account(tmp_path, prefix=prefix, platform_id="qq", account="1000000002") is True
-    assert {row["id"]: row["account"] for row in load_instances(tmp_path)} == {"rong": "", "koki": "1000000002"}
+    assert {row["id"]: row["accounts"]["qq"] for row in load_instances(tmp_path)} == {"rong": "", "koki": "1000000002"}
 
 
 @pytest.mark.parametrize("prefix", ["", "/", "  ", " / "])
@@ -766,19 +802,19 @@ def test_recording_with_an_empty_prefix_lands_on_the_root_instance(tmp_path: Pat
     save_instance(tmp_path, instance_id="koki", label="小号", idx=1)
 
     assert record_account(tmp_path, prefix=prefix, platform_id="qq", account="1000000001") is True
-    assert {row["id"]: row["account"] for row in load_instances(tmp_path)} == {"rong": "1000000001", "koki": ""}
+    assert {row["id"]: row["accounts"]["qq"] for row in load_instances(tmp_path)} == {"rong": "1000000001", "koki": ""}
 
 
 def test_recording_against_a_prefix_nobody_claims_does_nothing(tmp_path: Path) -> None:
     save_instance(tmp_path, instance_id="koki", label="小号", idx=1)
     assert record_account(tmp_path, prefix="/i/nobody", platform_id="qq", account="1000000002") is False
-    assert load_instances(tmp_path)[0]["account"] == ""
+    assert load_instances(tmp_path)[0]["accounts"] == {"qq": ""}
 
 
 def test_recording_a_blank_account_does_nothing(tmp_path: Path) -> None:
     save_instance(tmp_path, instance_id="rong", label="主号", idx=0)
     assert record_account(tmp_path, prefix="", platform_id="qq", account="") is False
-    assert load_instances(tmp_path)[0]["account"] == ""
+    assert load_instances(tmp_path)[0]["accounts"] == {"qq": ""}
 
 
 @pytest.mark.parametrize("platform_id,account", [
@@ -799,20 +835,19 @@ def test_recording_something_that_cleans_to_nothing_leaves_the_file_alone(
 
     assert record_account(tmp_path, prefix="", platform_id=platform_id, account=account) is False
     assert path.read_bytes() == before
-    assert load_instances(tmp_path)[0]["account"] == ""
+    assert load_instances(tmp_path)[0]["accounts"] == {"qq": ""}
 
 
 def test_recording_strips_the_account_before_writing_it(tmp_path: Path) -> None:
     save_instance(tmp_path, instance_id="rong", label="主号", idx=0)
     assert record_account(tmp_path, prefix="", platform_id="qq", account="  1000000001  ") is True
-    assert load_instances(tmp_path)[0]["account"] == "1000000001"
+    assert load_instances(tmp_path)[0]["accounts"] == {"qq": "1000000001"}
 
 
 def test_recording_normalises_the_platform_id(tmp_path: Path) -> None:
     save_instance(tmp_path, instance_id="rong", label="主号", idx=0)
     assert record_account(tmp_path, prefix="", platform_id="  QQ  ", account="1000000001") is True
-    assert load_instances(tmp_path)[0]["platform"] == "qq"
-    assert load_instances(tmp_path)[0]["account"] == "1000000001"
+    assert load_instances(tmp_path)[0]["accounts"] == {"qq": "1000000001"}
 
 
 @pytest.mark.parametrize("platform_id,account", [
@@ -824,7 +859,7 @@ def test_recording_a_value_that_cleans_to_the_current_one_does_not_rewrite(
     tmp_path: Path, platform_id: str, account: str,
 ) -> None:
     # 清洗后再比，否则每次带空白的重登都会重写一遍清单。
-    save_instance(tmp_path, instance_id="koki", label="小号", idx=1, account="1000000002")
+    save_instance(tmp_path, instance_id="koki", label="小号", idx=1, accounts={"qq": "1000000002"})
     path = instances_file(tmp_path)
     before = path.read_bytes()
 
@@ -836,8 +871,67 @@ def test_a_single_instance_deployment_is_not_given_a_roster_lock(tmp_path: Path)
     # 没有清单就是单实例：建出锁文件等于在别人的数据目录里凭空留下东西。
     path = instances_file(tmp_path)
     assert record_account(tmp_path, prefix="", platform_id="qq", account="1000000001") is False
+    assert record_platforms(tmp_path, prefix="", platform_ids=["qq", "feishu"]) is False
     assert not path.exists()
     assert not config_layout.lock_path(path).exists()
+
+
+# ── 记下现在跑的渠道 ───────────────────────
+
+def test_a_channel_added_by_hand_shows_up_with_nobody_logged_in(tmp_path: Path) -> None:
+    # 手改 .env 加了渠道，清单不会知道；启动时对一次，别的实例和控制台才看得到它。
+    save_instance(tmp_path, instance_id="koki", label="小号", idx=1, accounts={"qq": "1000000002"})
+
+    assert record_platforms(tmp_path, prefix="/i/koki", platform_ids=["qq", "feishu"]) is True
+
+    assert load_instances(tmp_path)[0]["accounts"] == {"qq": "1000000002", "feishu": ""}
+
+
+def test_a_channel_taken_away_drops_its_account(tmp_path: Path) -> None:
+    # 留着的话，这个号挂在一个已经不跑它的实例名下，别的实例永远登不上。
+    save_instance(tmp_path, instance_id="koki", label="小号", idx=1, accounts={"qq": "1000000002", "feishu": "cli_a1"})
+
+    assert record_platforms(tmp_path, prefix="/i/koki", platform_ids=["feishu"]) is True
+
+    assert load_instances(tmp_path)[0]["accounts"] == {"feishu": "cli_a1"}
+    # 号摘掉了，退回旧版用的 uin 不能留在原地。
+    assert "uin" not in instances_file(tmp_path).read_text(encoding="utf-8")
+
+
+def test_the_channels_follow_the_declared_order(tmp_path: Path) -> None:
+    save_instance(tmp_path, instance_id="koki", label="小号", idx=1, accounts={"qq": "1000000002", "feishu": "cli_a1"})
+
+    assert record_platforms(tmp_path, prefix="/i/koki", platform_ids=["feishu", "qq"]) is True
+
+    assert list(load_instances(tmp_path)[0]["accounts"].items()) == [("feishu", "cli_a1"), ("qq", "1000000002")]
+
+
+@pytest.mark.parametrize("declared", [["qq"], ["  QQ  "], ["qq", "qq"], ["qq", "", "  "]])
+def test_the_same_channels_again_do_not_rewrite(tmp_path: Path, declared: list[str]) -> None:
+    # 每次启动都会对一遍，没变就不该动文件。
+    save_instance(tmp_path, instance_id="koki", label="小号", idx=1, accounts={"qq": "1000000002"})
+    path = instances_file(tmp_path)
+    before = path.read_bytes()
+
+    assert record_platforms(tmp_path, prefix="/i/koki", platform_ids=declared) is False
+    assert path.read_bytes() == before
+    assert not config_layout.instance_account_path(tmp_path).exists()
+
+
+@pytest.mark.parametrize("declared", [[], [""], ["   ", ""]])
+def test_declaring_no_channel_at_all_changes_nothing(tmp_path: Path, declared: list[str]) -> None:
+    # 一个渠道都不跑的实例不存在：这是调用方没算出来，不是真的全撤了。
+    save_instance(tmp_path, instance_id="koki", label="小号", idx=1, accounts={"qq": "1000000002"})
+
+    assert record_platforms(tmp_path, prefix="/i/koki", platform_ids=declared) is False
+    assert load_instances(tmp_path)[0]["accounts"] == {"qq": "1000000002"}
+
+
+def test_channels_recorded_against_a_prefix_nobody_claims_do_nothing(tmp_path: Path) -> None:
+    save_instance(tmp_path, instance_id="koki", label="小号", idx=1)
+
+    assert record_platforms(tmp_path, prefix="/i/nobody", platform_ids=["qq", "feishu"]) is False
+    assert load_instances(tmp_path)[0]["accounts"] == {"qq": ""}
 
 
 # ── 摘掉实例 ───────────────────────────────

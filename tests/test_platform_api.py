@@ -109,20 +109,24 @@ def test_the_listing_includes_qq(call) -> None:
     assert qq["capabilities"]["mention"] == "native" and qq["capabilities"]["markdown"] is False
 
 
-def test_the_listing_keeps_every_platform_and_names_the_one_in_use(call, chatless) -> None:
-    # 认会话键的前缀要用全表：迁移过来的历史会话可能出自别的平台。current 才是本实例在跑的那个。
+def test_the_listing_keeps_every_platform_and_names_the_ones_in_use(call, chatless) -> None:
+    # 认会话键的前缀要用全表：迁移过来的历史会话可能出自别的平台。running 才是本实例在跑的那几个。
     body = call("GET", "/v1/platforms").json()
     assert {item["id"] for item in body["platforms"]} >= {"qq", "chatless"}
-    assert body["current"] == "qq"
+    assert body["running"] == ["qq"]
+    assert "current" not in body
 
 
-def test_the_listing_follows_the_declared_platform(call, chatless, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_listing_follows_the_declared_platforms(call, chatless, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(PLATFORM_ENV, "chatless")
-    assert call("GET", "/v1/platforms").json()["current"] == "chatless"
+    assert call("GET", "/v1/platforms").json()["running"] == ["chatless"]
+
+    monkeypatch.setenv(PLATFORM_ENV, "chatless, qq")
+    assert call("GET", "/v1/platforms").json()["running"] == ["chatless", "qq"]
 
 
-def test_only_the_current_platform_state_is_published(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chatless) -> None:
-    # 换过平台的实例盘上还留着旧平台的快照，算进来就会拿早已不跑的 bot 的兜底当真。
+def test_only_the_running_platforms_states_are_published(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chatless) -> None:
+    # 撤掉过渠道的实例盘上还留着那个平台的快照，算进来就会拿早已不跑的 bot 的兜底当真。
     _write_live(tmp_path, QQ_NAPCAT, {"connected": True})
     _write_live(tmp_path, chatless, {"connected": False})
 
@@ -130,6 +134,9 @@ def test_only_the_current_platform_state_is_published(tmp_path: Path, monkeypatc
 
     monkeypatch.setenv(PLATFORM_ENV, chatless.id)
     assert set(platform_api.published_states(tmp_path)) == {"chatless"}
+
+    monkeypatch.setenv(PLATFORM_ENV, f"qq,{chatless.id}")
+    assert list(platform_api.published_states(tmp_path)) == ["qq", "chatless"]
 
 
 def test_a_platform_that_never_published_has_no_state(tmp_path: Path, chatless) -> None:

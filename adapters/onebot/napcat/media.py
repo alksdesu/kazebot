@@ -5,18 +5,21 @@ import logging
 import asyncio
 import base64
 import binascii
-import contextlib
 import os
-import re
 import time
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any, Dict, Iterable, List, Mapping
 from urllib.parse import unquote, urlsplit
 import httpx
 from httpx import HTTPStatusError, TimeoutException
 from nonebot.adapters.onebot.v11 import Bot, Event
 from engine.attachments import sniff_image_mime
+from adapters._shared.inbound_files import (
+    IMAGE_EXT_BY_MIME as _IMAGE_EXT_BY_MIME,
+    inbound_file_reject_reason,
+    safe_attachment_name as _safe_attachment_name,
+    write_attachment as _write_attachment,
+)
 from ..config import (
     CLONOTH_WORKSPACE,
     IMAGE_CACHE_TTL_SECONDS,
@@ -27,8 +30,8 @@ from ..config import (
 )
 from ..live_config import live
 from .. import local_source
-from ..attachment_policy import (
-    inbound_file_reject_reason,
+from adapters._shared.attachment_policy import (
+    RecentAttachmentEntry,
     looks_like_file_query,
     looks_like_image_query,
     select_recent_attachment_entries,
@@ -40,13 +43,6 @@ from . import common, identity, message_text, models, outbound_attachments, proa
 logger = logging.getLogger("nonebot.plugin.clonoth_agent")
 
 
-_IMAGE_EXT_BY_MIME = MappingProxyType({
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/gif": ".gif",
-    "image/webp": ".webp",
-    "image/bmp": ".bmp",
-})
 
 
 # QQ 临时链接过期时文件服务回的状态码；别的状态码说明不了过期。
@@ -169,9 +165,9 @@ def _remember_recent_images(conversation_key: str, event: Event, attachments: Li
         kind = str(att.get("type") or "")
         if kind == "image":
             image_atts.append(att_copy)
-            q.append(models.RecentAttachmentEntry(att_copy, now, sender_key, message_id))
+            q.append(RecentAttachmentEntry(att_copy, now, sender_key, message_id))
         elif kind == "file":
-            fq.append(models.RecentAttachmentEntry(att_copy, now, sender_key, message_id))
+            fq.append(RecentAttachmentEntry(att_copy, now, sender_key, message_id))
         else:
             continue
         kept.append(att_copy)
@@ -366,16 +362,6 @@ def _iter_qq_image_sources(message: Any) -> List[models.ImageSource]:
     return sources
 
 
-def _safe_attachment_name(name: str, default: str = "attachment") -> str:
-    """清理 QQ 文件名，避免路径穿越和控制字符进入附件目录。"""
-    raw = Path(str(name or "").replace("\\", "/")).name.strip().strip(". ")
-    raw = re.sub(r"[\x00-\x1f\x7f]", "", raw)
-    raw = re.sub(r"[<>:\"/\\|?*]+", "_", raw)
-    if not raw:
-        raw = default
-    return raw[:120]
-
-
 def _source_basename(source: str) -> str:
     if _file_source_kind(source) == "local":
         return local_source.source_path(source).name
@@ -520,16 +506,6 @@ async def _read_source_bytes(client: httpx.AsyncClient, source: str, *, max_byte
     if kind != "remote":
         raise ValueError("invalid_source")
     return await _read_remote_bytes(client, source, max_bytes=max_bytes)
-
-
-def _write_attachment(path: Path, content: bytes) -> None:
-    """写一半失败就删掉，不留半截文件被当成附件。"""
-    try:
-        path.write_bytes(content)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            path.unlink(missing_ok=True)
-        raise
 
 
 def _file_read_error(exc: Exception) -> str:

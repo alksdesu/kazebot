@@ -33,7 +33,7 @@ from adapters._shared.conversation_hash import (  # noqa: E402
 )
 from adapters._shared.user_profiles import load_profiles  # noqa: E402
 from clonoth_runtime import offline_workspace  # noqa: E402
-from engine import memory_subjects  # noqa: E402
+from engine import identity_links, memory_subjects  # noqa: E402
 from engine.conversation_migration import (  # noqa: E402
     ConversationRekey,
     MigrationPlan,
@@ -370,6 +370,11 @@ def run_identity_binding(
         ) from taken
     except ValueError as error:
         raise BindingRefused(f"{target_path} 读不懂，先修好再绑：{error}") from error
+    if bucket == USER_BUCKET:
+        # 那边按别名记着谁和谁是同一个人，这里把别名换掉或让出去，记着的就指向了别人。
+        linked = next((name for name in (alias, rebind.replaced) if name and identity_links.person_of(workspace, name)), "")
+        if linked:
+            raise BindingRefused(f"{linked} 在控制台里和别的身份关联着，先到控制台解除关联再绑")
     report = IdentityReport(
         workspace=workspace, apply=apply, bucket=bucket, source=src, target=dst, alias=alias,
         replaced=rebind.replaced, released=released, changed=rebind.changed or released,

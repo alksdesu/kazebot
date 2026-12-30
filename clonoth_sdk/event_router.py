@@ -43,6 +43,7 @@ from .delivery_lanes import DeliveryLanes
 from .lease import lease_heartbeat
 from .outbound_store import OutboundOwnershipError, OutboundRecord, OutboundStore
 from .state import ChildTaskState, MainTaskState, SessionState, TriggerInfo
+from .task_activity import NodeStarted, StepsChanged, TaskActivity, ToolFinished, ToolStarted, task_steps
 from .types import (
     APPROVAL_ALLOWED,
     APPROVAL_DENIED,
@@ -111,6 +112,12 @@ class EventRouter:
                适配器实现平台操作。
                可选 ``close_approval_ui(approval_id, *, status, comment)``：亮过的审批
                在别处定案、超时或随任务结束作废时调用；不实现就跳过。
+               可选 ``show_reply_draft(trigger, text)``：入口节点的回答正写到这里，
+               text 是到目前为止的全文；定稿仍是随后的 send_reply，这一轮被取消、
+               打断或超时就没有定稿。不能在里面等平台请求；不实现就跳过。
+               可选 ``show_task_activity(trigger, activity)``：这一轮任务里的一个动静
+               （节点开工、待办清单改了、工具开始和结束，见 task_activity），委派出去的
+               任务的也算。不能在里面等平台请求；不实现就跳过。
 
     用法::
 
@@ -1418,6 +1425,72 @@ class EventRouter:
         # 适配器可通过 set_raw_event_hook 拦截 stream_delta 事件来实现。
 
     # ------------------------------------------------------------------
+    #  reply_stream — 正在写的回答
+    # ------------------------------------------------------------------
+
+    async def _handle_reply_stream(self, event: Event) -> None:
+        """入口节点的回答写到哪了，转给实现了 show_reply_draft 的适配器。"""
+        p = event.payload
+        src_seq = int(p.get("source_inbound_seq") or 0)
+        show = getattr(self._cb, "show_reply_draft", None)
+        trigger = self._state.get_trigger(src_seq) if src_seq else None
+        if show is None or trigger is None or str(p.get("node_id") or "") != self._entry_node_id:
+            return
+        trigger.refresh()
+        await show(trigger, str(p.get("text") or ""))
+
+    # ------------------------------------------------------------------
+    #  任务里的动静 — 节点开工、待办清单、工具起止
+    # ------------------------------------------------------------------
+
+    async def _forward_task_activity(
+        self, event: Event, describe: Callable[[dict[str, Any]], TaskActivity],
+    ) -> None:
+        """一轮任务里的一个动静，转给实现了 show_task_activity 的适配器。系统节点干的不算这一轮的活。"""
+        show = getattr(self._cb, "show_task_activity", None)
+        if show is None:
+            return
+        p = event.payload
+        node_id = str(p.get("node_id") or "")
+        src_seq = int(p.get("source_inbound_seq") or 0)
+        trigger = self._state.get_trigger(src_seq) if src_seq else None
+        if trigger is None or not node_id or node_id.startswith("system."):
+            return
+        await show(trigger, describe({
+            "task_id": str(p.get("task_id") or ""),
+            "node_id": node_id,
+            "entry": node_id == self._entry_node_id,
+        }))
+
+    async def _handle_node_started(self, event: Event) -> None:
+        await self._handle_node_event(event)
+        p = event.payload
+        await self._forward_task_activity(event, lambda scope: NodeStarted(
+            **scope, node_name=str(p.get("node_name") or ""), model=str(p.get("model") or ""),
+        ))
+
+    async def _handle_todo_updated(self, event: Event) -> None:
+        p = event.payload
+        await self._forward_task_activity(event, lambda scope: StepsChanged(**scope, steps=task_steps(p.get("items"))))
+
+    async def _handle_tool_call_start(self, event: Event) -> None:
+        p = event.payload
+        arguments = p.get("arguments")
+        await self._forward_task_activity(event, lambda scope: ToolStarted(
+            **scope, call_id=str(p.get("tool_call_id") or ""), tool_name=str(p.get("tool_name") or ""),
+            arguments=arguments if isinstance(arguments, dict) else {},
+        ))
+
+    async def _handle_tool_call_end(self, event: Event) -> None:
+        p = event.payload
+        elapsed = p.get("elapsed_ms")
+        await self._forward_task_activity(event, lambda scope: ToolFinished(
+            **scope, call_id=str(p.get("tool_call_id") or ""), tool_name=str(p.get("tool_name") or ""),
+            status=str(p.get("status") or ""),
+            elapsed_ms=float(elapsed) if isinstance(elapsed, (int, float)) else 0.0,
+        ))
+
+    # ------------------------------------------------------------------
     #  approval_requested — 审批请求处理
     # ------------------------------------------------------------------
 
@@ -1901,7 +1974,7 @@ class EventRouter:
             logger.error("on_engine_restarted callback error: %s", e)
 
     async def _handle_raw_only_event(self, event: Event) -> None:
-        """只给 on_raw_event hook 看的展示层事件（tool_call_* / stream_end），SDK 不改状态。"""
+        """只给 on_raw_event hook 看的展示层事件（tool_call_delta / stream_end），SDK 不改状态。"""
         return None
 
     # ==================================================================
@@ -1917,10 +1990,11 @@ class EventRouter:
         "task_created":      _handle_task_created,
         "outbound_message":  _handle_outbound_message,
         "intermediate_reply": _handle_intermediate_reply,
-        "node_started":      _handle_node_event,
+        "node_started":      _handle_node_started,
         "node_completed":    _handle_node_event,
         "handoff_progress":  _handle_handoff_progress,
         "stream_delta":      _handle_stream_delta,
+        "reply_stream":      _handle_reply_stream,
         "approval_requested": _handle_approval_requested,
         "task_completed":    _handle_task_lifecycle,
         "task_cancelled":    _handle_task_lifecycle,
@@ -1933,8 +2007,9 @@ class EventRouter:
         "context_reset":     _handle_context_reset,
         "inbound_accepted":  _handle_inbound_accepted,
         "engine_registered": _handle_engine_registered,
-        "tool_call_start":  _handle_raw_only_event,
-        "tool_call_end":    _handle_raw_only_event,
+        "todo_updated":     _handle_todo_updated,
+        "tool_call_start":  _handle_tool_call_start,
+        "tool_call_end":    _handle_tool_call_end,
         "tool_call_delta":  _handle_raw_only_event,
         "stream_end":       _handle_raw_only_event,
         "approval_decided": _handle_approval_decided,

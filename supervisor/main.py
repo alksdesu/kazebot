@@ -16,11 +16,11 @@ from fastapi.responses import RedirectResponse
 
 import config_layout
 from clonoth_runtime import TASK_REAP_INTERVAL_SECONDS, env_bool, process_workspace
-from platforms.registry import PLATFORM_ENV, UnknownPlatform, current_platform
+from platforms.registry import PLATFORM_ENV, UnknownPlatform, declared_account, running_platforms
 from workspace import CONFIG_ERROR_EXIT_CODE
 
 from .api import create_app
-from .instances import url_prefix
+from .instances import InstanceDirectoryError, account_owner, record_platforms, url_prefix
 from .logging_setup import configure_supervisor_logging
 from .config_store import ConfigStore
 from .eventlog import EventLog, SYSTEM_SESSION_ID
@@ -91,7 +91,7 @@ def main() -> None:
 
     # 运行期「本实例在跑什么」处处认这一个值，写错了宁可不起，也别带着一个不存在的平台跑下去。
     try:
-        current_platform()
+        running = running_platforms()
     except UnknownPlatform as exc:
         _logger.error(f"[supervisor] {exc}；改 .env 里的 {PLATFORM_ENV} 后再启动")
         sys.exit(CONFIG_ERROR_EXIT_CODE)
@@ -115,6 +115,21 @@ def main() -> None:
     except Exception:
         _logger.exception("[supervisor] 配置搬进 config/ 失败，先修好再启动")
         sys.exit(CONFIG_ERROR_EXIT_CODE)
+
+    # 手改 .env 加减渠道，清单不会知道：启动时对一次，控制台和别的实例看到的才是现在跑的这几个。
+    declared = {platform.id: declared_account(platform) for platform in running}
+    try:
+        for platform in running:
+            owner = account_owner(workspace_root, platform.id, declared[platform.id], prefix=url_prefix())
+            if owner is not None:
+                # 同一个应用两个实例一起连，平台把消息随机分给其中一个，两边都像在丢消息。
+                _logger.warning(
+                    f"[supervisor] {platform.display_name} 的账号 {declared[platform.id]} 在实例 {owner['label']} 那边也登记着，"
+                    "两个实例不能接同一个账号"
+                )
+        record_platforms(workspace_root, prefix=url_prefix(), platform_ids=list(declared), declared=declared)
+    except (OSError, InstanceDirectoryError) as exc:
+        _logger.warning(f"[supervisor] 本实例跑的渠道没记进实例清单：{getattr(exc, 'reason', exc)}")
 
     events_path = data_dir / "events.jsonl"
     config_path = config_layout.models_path(workspace_root)

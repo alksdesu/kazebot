@@ -4,6 +4,7 @@ import { Empty, ErrorText } from '../components/settings/pages/settingsControls'
 import { DiagnosticsPanel } from '../features/operations/DiagnosticsPanel';
 import { PlainPage } from './components';
 import { AccountSettingsPage } from './AccountSettingsPage';
+import { accountSearchSections } from './AccountWorkspace';
 import { CacheUsagePage } from './CacheUsagePage';
 import { FEATURES_SCOPE, type ConfigScope } from './configScope';
 import { ConnectionCard } from './ConnectionCard';
@@ -15,12 +16,13 @@ import { ModelsPage } from './ModelsPage';
 import { PersonaPage } from './PersonaPage';
 import { PlatformPage } from './PlatformPage';
 import { ProvidersPage } from './ProvidersPage';
+import { FEISHU_PARTS } from './feishuParts';
 import { QQ_PARTS } from './qqParts';
 import { NO_PARTS, type PageParts } from './sectionParts';
 import type { SectionPick } from './sectionPick';
 import type { SearchableSection } from './schemaSearch';
 import { StickersPage } from './StickersPage';
-import { QQ_NAPCAT, type PlatformDescriptor } from '../platforms/registry';
+import { FEISHU_ID, QQ_NAPCAT, type PlatformDescriptor } from '../platforms/registry';
 import { usePlatformRegistryState } from '../platforms/usePlatformRegistry';
 
 export interface ConsolePageDefinition {
@@ -34,7 +36,8 @@ export interface ConsolePageDefinition {
   configScope?: ConfigScope;
   /** 这页摆那份 schema 里的哪几块。不给就是整份。 */
   sections?: SectionPick;
-  searchSections?: readonly SearchableSection[];
+  /** 这页自己画的折叠分区，侧栏搜索命中了就展开那一块。跟着在跑的渠道变，所以按渠道给。 */
+  searchSections?: (channels: readonly PlatformDescriptor[]) => readonly SearchableSection[];
 }
 
 /** 不分平台的那几页：它是谁、记得什么、图库里有什么。 */
@@ -44,11 +47,8 @@ export const BOT_PAGES: ConsolePageDefinition[] = [
     label: '账号与连接',
     icon: 'account_circle',
     Page: AccountSettingsPage,
-    note: '管理实例、共享配置和当前实例的账号连接。每个实例只连接一个平台、登录一个账号。',
-    searchSections: [{
-      id: 'account', label: '账号与连接',
-      text: '账号与连接 account 多开实例 共享配置 机器人账号 快速切换 记忆归属',
-    }],
+    note: '管理实例、共享配置和当前实例的账号连接。每个实例可以同时接几个渠道，每个渠道登录一个账号。',
+    searchSections: accountSearchSections,
   },
   {
     id: 'persona',
@@ -134,6 +134,7 @@ interface PlatformPageExtras {
 
 const PLATFORM_PAGE_EXTRAS: Readonly<Record<string, PlatformPageExtras>> = {
   [QQ_NAPCAT.id]: { parts: QQ_PARTS },
+  [FEISHU_ID]: { parts: FEISHU_PARTS },
 };
 
 const platformNote = (platform: PlatformDescriptor): string =>

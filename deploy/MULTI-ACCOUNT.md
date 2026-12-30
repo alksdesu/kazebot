@@ -1,6 +1,6 @@
 # 一台机器跑多个 bot
 
-一个实例就是一个 bot：只跑一个平台（在 `.env` 的 `CLONOTH_PLATFORM` 里声明，没写的是 QQ）、登一个号，人格、记忆、渠道、模型各自一份。一个 adapter 进程只服务一个号（账号作用域是单值，群历史等缓存按裸群号索引），所以多开的形态是**几套独立进程共用一份代码**。同一个平台想登第二个号、或者想接另一个平台，都是再开一个实例。
+一个实例就是一个 bot，人格、记忆、渠道、模型各自一份。它可以同时接几个平台（在 `.env` 的 `CLONOTH_PLATFORM` 里声明，逗号分隔，比如 `qq,feishu`；没写的是 QQ），每个平台登一个号：几个平台上是同一个 bot，记忆共用，会话各记各的。一个 adapter 进程只服务一个平台的一个号（账号作用域是单值，群历史等缓存按裸群号索引），所以多开的形态是**几套独立进程共用一份代码**。同一个平台想登第二个号，是再开一个实例；想让同一个 bot 多接一个平台，是给这个实例加一个渠道，见下面「给已有的实例加渠道」。
 
 ```
 /opt/kazebot/                 代码，git 更新一次，全部实例生效；序号 0 的实例就住在这里，端口与路径和单实例时一样
@@ -35,15 +35,16 @@
 | `label` | 控制台上显示的备注 |
 | `path` | URL 前缀，序号 0 为空 |
 | `idx` | 序号，决定端口 |
-| `platform` | 这个实例跑的平台 id，比如 `qq` |
-| `account` | 登录的账号，比如 `"1000000002"`；还没登录过是空串 |
-| `uin` | QQ 实例另记的一份账号，只给退回改造前的版本时读 |
+| `accounts` | 这个实例接的各个平台和各自的账号，按 `.env` 里声明的先后，比如 `{qq: "1000000002", feishu: "cli_a1b2c3"}`；还没有账号的是空串 |
+| `uin` | 接着 QQ 的实例另记的一份 QQ 号，只给退回改造前的版本时读 |
 
-`account` 建实例时可以先填；之后在控制台快速切换、扫码登录成功，本实例的 supervisor 会把新号记下来。别的实例据此拦着同一个号双登 —— 同一个号两边登，会互相把对方踢下线，数据也会分成两份。前端置灰之外，supervisor 的切号接口也会拒绝。比的是平台加账号：同机的 QQ 实例和别的平台的实例，号长得一样也互不相干。
+账号建实例时可以先填。之后的事分两种：要登录的平台（QQ），在控制台快速切换、扫码登录成功，本实例的 supervisor 会把新号记下来；账号写在 `.env` 里的平台（飞书的 App ID），supervisor 每次启动照 `.env` 记。别的实例据此拦着同一个号双登 —— 同一个 QQ 号两边登，会互相把对方踢下线，数据也会分成两份；同一个飞书应用两边接，事件只会随机落到其中一边。前端置灰之外，supervisor 的切号接口也会拒绝，启动时发现 `.env` 里的账号已经归别的实例会在日志里告警。比的是平台加账号：同机的 QQ 实例和别的平台的实例，号长得一样也互不相干。
 
-新号先记在本实例自己的 `data/instance_account.yaml`（实例名、平台、账号）：`kazebot@` 的沙箱只放开实例自己的工作区，数据根下的 `instances.yaml` 它写不了。谁读清单都会把各实例的这份叠上去，以它为准；主实例写得动清单，会顺带同步进自己那一条。两处都没记上时，切号的响应里带 `roster_error`，号照样换成了，只是别的实例拦不住它。
+接哪几个平台以实例实际在跑的为准：supervisor 启动时把 `.env` 声明的渠道和清单对一遍，对不上就改过来，撤掉的渠道连同它的号一起摘掉。
 
-改造前的两种写法照样认：只有 `uin` 的老条目，和一个实例挂几个平台时的 `accounts` 映射（认其中 QQ 那一项）。下次改写清单时会换成上面的写法。
+这些都先记在本实例自己的 `data/instance_account.yaml`（实例名、各平台的账号）：`kazebot@` 的沙箱只放开实例自己的工作区，数据根下的 `instances.yaml` 它写不了。谁读清单都会把各实例的这份叠上去，以它为准；主实例写得动清单，会顺带同步进自己那一条。两处都没记上时，切号的响应里带 `roster_error`，号照样换成了，只是别的实例拦不住它。
+
+改造前的两种写法照样认：只有 `uin` 的老条目，和只能记一个平台时的 `platform` 加 `account`。下次改写清单时会换成上面的写法。
 
 ## 启用
 
@@ -53,22 +54,53 @@
 sudo /opt/kazebot/deploy/install_provision.sh <主实例名> <主实例QQ号>
 ```
 
-它会装好 root 侧组件与 polkit 规则（系统解释器缺 PyYAML 时顺带装 `python3-yaml`，root 侧脚本只认它）、建 `/opt/kazebot-data`、用 drop-in 放开主实例对它的写权限、给主实例的 supervisor 和 QQ 适配器都补上清单路径，并把主实例登记进清单；宿主清理的定时任务也在这一步装上，见下面「宿主清理」。装完控制台的「账号 → 多开实例」里就能直接建实例。老写法 `install_provision.sh <主实例QQ号>` 照旧能用：实例名和 QQ 号都是那个号。
+它会装好 root 侧组件与 polkit 规则（系统解释器缺 PyYAML 时顺带装 `python3-yaml`，root 侧脚本只认它）、建 `/opt/kazebot-data`、用 drop-in 放开主实例对它的写权限、给主实例的 supervisor 和各渠道的适配器都补上清单路径，并把主实例登记进清单；宿主清理的定时任务也在这一步装上，见下面「宿主清理」。装完控制台的「账号 → 多开实例」里就能直接建实例。老写法 `install_provision.sh <主实例QQ号>` 照旧能用：实例名和 QQ 号都是那个号。
 
-**改过 `provision_instance.sh`、`cloudflared_ingress.py`、polkit 规则或 `deploy/systemd/` 里的模板之后要重跑一次** —— git 更新的是 `/opt/kazebot` 里的源，不会自动同步到 `/usr/local/lib` 和 `/etc`。实例改按 bot 命名这一次就要重跑：老 polkit 规则只放行纯数字的实例名，老的删实例脚本也只按 `uin` 摘清单。清单的锁文件改名成 `.instances.yaml.lock` 这一次也要重跑：老的删实例脚本锁的还是 `instances.yaml.lock`，和 supervisor 锁不到一起，同时改清单会丢条目。
+**改过 `provision_instance.sh`、`cloudflared_ingress.py`、polkit 规则或 `deploy/systemd/` 里的模板之后要重跑一次** —— git 更新的是 `/opt/kazebot` 里的源，不会自动同步到 `/usr/local/lib` 和 `/etc`。实例改按 bot 命名这一次就要重跑：老 polkit 规则只放行纯数字的实例名，老的删实例脚本也只按 `uin` 摘清单。清单的锁文件改名成 `.instances.yaml.lock` 这一次也要重跑：老的删实例脚本锁的还是 `instances.yaml.lock`，和 supervisor 锁不到一起，同时改清单会丢条目。实例能接飞书这一次也要重跑：老的建实例脚本只认 QQ，声明了别的渠道的实例它会拒绝搭，`/usr/local/lib/kazebot/units/` 里也没有飞书适配器的模板。
 
 ## 建实例
 
-控制台「账号 → 多开实例」，填实例名、备注和要登录的 QQ 号（可留空）点「建实例」，进度就在下面滚。约一两分钟，完成后去它自己的控制台扫码。
+控制台「账号 → 多开实例」，填实例名、备注，勾上要接的渠道、各填一个账号（可留空）点「建实例」，进度就在下面滚。约一两分钟。完成后接着 QQ 的去它自己的控制台扫码，接着飞书的把应用凭证写进它的 `.env`（见 [FEISHU.md](FEISHU.md)）。
 
 命令行等价物（控制台不可用时）：
 
 ```bash
-sudo /opt/kazebot/deploy/new_instance.sh <实例名> [标签] [QQ号]
+sudo /opt/kazebot/deploy/new_instance.sh <实例名> [标签] [QQ号] [渠道=账号 ...]
 tail -f /opt/kazebot-data/provision-<实例名>.log
 ```
 
-两条路都走同一份脚手架逻辑（`supervisor/provisioning.py`）和同一个 root 侧脚本。
+不点名渠道就只接 QQ。要接别的写成 `feishu=<App ID>`，账号可以先空着（`feishu=`）；只接飞书就不给 QQ 号。
+
+两条路都走同一份脚手架逻辑（`supervisor/provisioning.py`）和同一个 root 侧脚本。root 侧按实例 `.env` 声明的渠道搭：接着 QQ 才建 NapCat 容器、装 `kazebot-qq@` 和账号动作那一对单元，接着飞书才装 `kazebot-feishu@`。
+
+## 给已有的实例加渠道
+
+```bash
+sudo /opt/kazebot/deploy/add_channel.sh <实例名> <渠道> [账号]
+```
+
+它做四件事：
+
+1. 加的是第二个渠道时，先跑 `deploy/migrate_memory_origin.py`，把已有的、还没记来源的记忆标成原来那个平台来的。只接着一个渠道时这些记忆全出自它，加完之后就分不清了，所以这一步排在最前面。管理员在控制台手写的记忆不标。
+2. 改这个实例的 `.env`：`CLONOTH_PLATFORM` 里加上这个渠道，写下它的账号和端口那几行，已有的键不动。
+3. 把这个渠道的服务搭起来。
+4. 重启这个实例的 supervisor —— 接哪几个渠道是 supervisor 启动时读的，绑在它上面的适配进程跟着一起重启，**这个实例的 bot 会断开几十秒**。
+
+在终端里跑会先问一句再动手；可以重跑，做完的步骤自己跳过。想先看看第 1 步会标多少条，不加 `--apply` 跑一遍是预演：
+
+```bash
+sudo -u kazebot /opt/kazebot/.venv/bin/python /opt/kazebot/deploy/migrate_memory_origin.py --workspace <实例工作区> --platform qq
+```
+
+手改 `.env` 加渠道的话这一步不会自己发生，要先手动带 `--apply` 跑一遍。
+
+- 多开实例走的是 `provision_instance.sh create`：它本来就能重跑，这次只是补上新渠道那一套。
+- 主实例只接得上飞书：它的 QQ 那一套是 `bootstrap.sh` 装机时搭的。脚本把 `kazebot-feishu.service` 装进 `/etc/systemd/system/`，并把 QQ 适配单元上认数据根、放开共享目录的 drop-in 照抄一份给它。
+- 还没启用多开的单机部署只有一个实例，实例名写什么都认它。
+
+撤掉一个渠道没有脚本：从 `.env` 的 `CLONOTH_PLATFORM` 里删掉它，`systemctl disable --now` 它的适配单元，再重启 supervisor。它的会话和别名表留在 `data/` 里，重新接上时还在。
+
+之所以是 root 跑的脚本而不是控制台上的按钮：加渠道要装单元、可能要建容器，这些给 supervisor 开口子就等于给 agent 开口子。建实例已经有一条 polkit 白名单，不为不常做的事再开一条。
 
 ## 删实例
 
@@ -89,9 +121,10 @@ supervisor 跑在 `kazebot` 下，`ProtectSystem=strict` + `NoNewPrivileges=yes`
 - **不用 `/opt/kazebot/.venv` 的解释器。** 同理，用 `/usr/bin/python3`。
 - **脚本里不出现递归删除。** 删实例只 `mv` 归档。
 - **宿主清理只跑自己那一份。** `qq_cache.py` 只用标准库；它一 import 仓库里的模块，root 拿到的就又是 kazebot 可写的代码。
-- **实例名的正则几处必须一致**：`supervisor/provisioning.py`、`provision_instance.sh`、`cloudflared_ingress.py`、polkit 规则，外加两个手动入口 `new_instance.sh`、`install_provision.sh`。宽的那一处说了算。
+- **实例名的正则几处必须一致**：`supervisor/provisioning.py`、`provision_instance.sh`、`cloudflared_ingress.py`、polkit 规则，外加三个手动入口 `new_instance.sh`、`install_provision.sh`、`add_channel.sh`。宽的那一处说了算。
+- **root 侧只搭它认得的渠道。** `.env` 里声明了它不会搭的渠道就整个拒绝：装半套比不装更难查。单元模板只从 `/usr/local/lib/kazebot/units/` 装。
 
-`tests/test_provisioning.py` 会静态检查上面每一条。
+`tests/test_provisioning.py` 和 `tests/test_channel_provisioning.py` 会静态检查上面每一条。
 
 ## 宿主清理
 
@@ -112,7 +145,7 @@ journalctl -u kazebot-host-cleanup -n 100 --no-pager
 
 ## 端口
 
-按序号推导，序号 0 就是单实例部署原有的那一组。唯一真源是 `supervisor/instances.py` 的 `ports_for()`：supervisor 的端口由核心定，平台进程要的端口由平台描述的 `instance_ports` 声明（QQ 声明了 NoneBot、转发桥、NapCat WebUI 三个）。名字重复、两个序号落到同一个端口，`ports_for()` 直接报错。新实例 `.env` 里平台那几行由平台的 `instance_env` 钩子写，QQ 的在 `adapters/onebot/provisioning.py`。
+按序号推导，序号 0 就是单实例部署原有的那一组。唯一真源是 `supervisor/instances.py` 的 `ports_for()`：supervisor 的端口由核心定，平台进程要的端口由平台描述的 `instance_ports` 声明（QQ 声明了 NoneBot、转发桥、NapCat WebUI 三个）。名字重复、两个序号落到同一个端口，`ports_for()` 直接报错。新实例 `.env` 里平台那几行由平台的 `instance_env` 钩子写，QQ 的在 `adapters/onebot/provisioning.py`；账号写在 `.env` 里的平台另在平台描述里声明 `account_env`（飞书是 `FEISHU_APP_ID`），建实例时照它写、supervisor 启动时照它记进清单。飞书的适配进程只往外连，不占端口。
 
 | | supervisor | NoneBot | bridge | NapCat WebUI |
 |---|---|---|---|---|
@@ -139,6 +172,8 @@ journalctl -u kazebot-host-cleanup -n 100 --no-pager
 ## 隔离到什么程度
 
 会话上下文、长期记忆、人物画像、渠道密钥、人格、群白名单、附件全部各自一份。
+
+同一个实例里的几个渠道是另一回事：它们是同一个 bot。会话按渠道分开，在 QQ 上聊的和在飞书上聊的各是各的上下文；长期记忆是一份，每条记着是从哪个渠道来的。同一个人在两个渠道上默认是两个人，在控制台「账号与连接 → 跨渠道认人」或者用 `/绑定身份` 认成同一个人之后，关于他的记忆两边通用。
 
 **表情包库是唯一共享的数据**：图片和索引都在 `/opt/kazebot-data/stickers/`，各工作区的 `data/stickers` 是指向它的软链。一个实例在群里攒到的表情包，其它实例立刻能用；谁丢弃的图，谁都不会再收第二次。用法见 [STICKERS.md](STICKERS.md)。
 
@@ -173,7 +208,7 @@ journalctl -u kazebot-host-cleanup -n 100 --no-pager
 
 升级时还需要完成以下步骤，再在控制台建组或加入：
 
-1. 备份并核对现有单元的本机修改，把新版 `kazebot@.service`、`kazebot-qq@.service`、`kazebot-cleanup@.service` 安装到 `/etc/systemd/system/`；保留本机所需的 drop-in。
+1. 备份并核对现有单元的本机修改，把新版 `kazebot@.service`、`kazebot-qq@.service`、`kazebot-cleanup@.service` 安装到 `/etc/systemd/system/`（接着飞书的实例还有 `kazebot-feishu@.service`）；保留本机所需的 drop-in。
 2. 执行 `systemctl daemon-reload`，在维护窗口重启主实例 `kazebot-qq.service`，以及本次升级的各实例 `kazebot@<实例名>.service`、`kazebot-qq@<实例名>.service`。只重启 engine 不会重建 supervisor 或 bot 的 systemd 文件系统沙箱。
 3. 用 `systemctl show <单元名> -p ReadWritePaths` 核对共享目录权限，并检查服务状态与日志。主 supervisor 的权限来自 `10-instances.conf`，主 QQ 的权限来自 `20-shared-config.conf`，多实例的权限来自新版模板。
 4. 给旧实例工作区补上指向 `/opt/kazebot/defaults` 的 `defaults` 软链；若同名位置已有内容，先核对并保留，不能直接覆盖。
@@ -182,9 +217,10 @@ journalctl -u kazebot-host-cleanup -n 100 --no-pager
 
 | 变量 | 作用 |
 |---|---|
+| `CLONOTH_PLATFORM` | 这个实例接哪几个平台，逗号分隔，比如 `qq,feishu`；不写就是 QQ。supervisor 和各适配进程启动时读，改完都要重启。写了不认识的平台，或者某个适配进程发现里面没有自己，都以 78 退出并停住 |
 | `CLONOTH_WORKSPACE` | 工作区根。不设时回落到代码目录，行为与改造前一致。实例的工作区由 systemd 单元给，实例 `.env` 里别写这一行：`EnvironmentFile=` 的值总是盖过单元里的 `Environment=`，整份抄主实例的 `.env` 过来，这个实例就落到了主实例的目录 |
 | `CLONOTH_URL_PREFIX` | 控制台与 API 挂载的路径前缀，留空为根 |
 | `CLONOTH_MAINTENANCE_SCOPE` | 定期清理管到哪：`workspace` 只清本工作区，不设就是 `all`，连宿主级的一起。装了宿主清理的机器，单元里已经写成 `workspace` |
-| `CLONOTH_INSTANCES_FILE` | 共享清单位置，默认 `<工作区>/config/instances.yaml`。数据根按它认，同一个实例的 supervisor、QQ 适配器和清理单元必须设成同一个：少设一个，共享表情包库和共享组的配置在那个进程眼里就在工作区外面 |
+| `CLONOTH_INSTANCES_FILE` | 共享清单位置，默认 `<工作区>/config/instances.yaml`。数据根按它认，同一个实例的 supervisor、各渠道的适配器和清理单元必须设成同一个：少设一个，共享表情包库和共享组的配置在那个进程眼里就在工作区外面 |
 | `NAPCAT_WEBUI_URL` | 本实例对应的 NapCat WebUI，默认 `http://127.0.0.1:6099` |
 | `CLONOTH_PORT` / `PORT` / `ONEBOT_FORWARD_BRIDGE_PORT` | 三个监听端口 |

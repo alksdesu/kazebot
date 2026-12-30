@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List
 from adapters._shared.aliases import alias_from_index
+from adapters._shared.inbound_text import identity_lines, sanitize_name
 from platforms.builtin import QQ_NAPCAT
 from platforms.ids import normalize_id
 
@@ -12,11 +13,7 @@ from . import anonymize, permissions, state
 logger = logging.getLogger("nonebot.plugin.clonoth_agent")
 
 
-def _sanitize_name(name: str, max_len: int = 32) -> str:
-    """清洗成员名称，避免换行和结构符号破坏输入格式。"""
-    name = (name or "").replace("\n", " ").replace("\r", " ")
-    name = name.replace("[", "(").replace("]", ")").strip()
-    return (name[:max_len] + "…") if len(name) > max_len else (name or "未知成员")
+_sanitize_name = sanitize_name
 
 
 def _qq_user_profile(user_id: Any) -> Dict[str, Any]:
@@ -134,25 +131,10 @@ def _user_identity_lines(event: Any, display_name: str) -> List[str]:
     """生成模型可见的用户身份/称呼提示；权限仍由代码侧 platform_auth 控制。"""
     anonymous = bool(_anonymous_identity(event))
     user_id = "" if anonymous else getattr(event, "user_id", "")
-    profile = _qq_user_profile(user_id)
-    stable_user = _event_user_alias(event)
-    lines = [
-        f"稳定用户标识: {stable_user}",
-        f"显示名: {_sanitize_name(display_name)}",
-        # 标识排在显示名前面、历史里又每行都跟着，模型很容易拿它当称呼；而 @ 标记确实要用它，不能一概禁。
-        f"称呼规则: 说到这个人时用显示名，{stable_user} 只在 [at:{stable_user}] 里用，不要写进正文",
-    ]
-    address_as = str(profile.get("address_as") or "").strip()
-    if address_as:
-        lines.append(f"称呼要求: 请称呼该用户为「{_sanitize_name(address_as)}」")
-    title = str(profile.get("title") or "").strip()
-    if title:
-        lines.append(f"身份标签: {_sanitize_name(title)}")
-    note = str(profile.get("note") or "").strip()
-    if note:
-        lines.append(f"称呼/语气备注: {_sanitize_name(note, max_len=80)}")
-    lines.append(f"Clonoth 管理员: {'是' if (not anonymous and permissions._is_admin_user(user_id)) else '否'}")
-    lines.append("权限说明: 管理员权限仅由系统配置判定，以上称呼配置不授予任何权限。")
-    if anonymous:
-        lines.append("身份说明: 群匿名消息，发送者身份无法核验")
-    return lines
+    return identity_lines(
+        alias=_event_user_alias(event),
+        display_name=display_name,
+        is_admin=not anonymous and permissions._is_admin_user(user_id),
+        profile=_qq_user_profile(user_id),
+        anonymous=anonymous,
+    )

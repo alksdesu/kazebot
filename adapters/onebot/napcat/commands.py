@@ -2,24 +2,19 @@
 from __future__ import annotations
 
 import logging
-import asyncio
-import datetime as dt
-import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 from nonebot.adapters.onebot.v11 import Bot, Event
-from engine.memory_hit_cache import prune_namespace_hits
-from engine.memory_namespace import conversation_namespace, memory_book_files
+from engine.memory_namespace import conversation_namespace
 from ..config import CLONOTH_WORKSPACE, CUSTOM_FACE_METADATA_PATH, CUSTOM_FACE_NAMES_PATH
-from adapters._shared import capability
-from adapters._shared.send_guard import AmbiguousClaim
+from adapters._shared import approval_receipts, capability, identity_binding, management_commands
+from adapters._shared.feature_gateway import command_help
 from ..send_contract import target_from_idempotency_key
 from ..emoji_handler import (
     count_duplicate_face_names,
     duplicated_detail_names,
     format_custom_face_detail_line,
 )
-from stickers.store import STATE_LIBRARY, STATE_PENDING
 
 from . import common, emotes, identity, media, models, permissions, proactive, routing, state
 
@@ -31,29 +26,26 @@ _HELP_RE = common._cmd_re(("帮助", "命令", "命令列表", "菜单", "help",
 
 # (能力, 用法, 说明)。能力为空 = 谁都能用。这张表是 /帮助 的唯一数据源，
 # 加命令不更新它，用户就永远不知道它存在。
-_COMMAND_CATALOG: tuple[tuple[str, str, str], ...] = (
+_COMMAND_CATALOG: tuple[management_commands.HelpEntry, ...] = (
     ("", "/生图 <描述>", "直接出图，不走闲聊"),
     ("", "/生图帮助", "绘图的参数与写法"),
     ("", "/画师串列表", "可用画风预设"),
     ("draw_preset", "/切换画师串 <名>", "改所有人的默认画风"),
-    ("model", "/当前模型", "看主模型是哪个"),
-    ("model", "/切换模型 <名>", "改全局主模型"),
+    *management_commands.HELP_MODEL,
     ("custom_face", "/表情包帮助", "收藏表情的全部命令"),
-    ("clear_memory", "/清除群记忆 [群名]", "清掉群的长期记忆"),
-    ("dream", "/整理记忆", "立刻整理一遍记忆：合并重复、清掉过期"),
+    management_commands.HELP_CLEAR_MEMORY,
+    management_commands.HELP_DREAM,
+    ("", identity_binding.COMMAND, identity_binding.HELP),
     ("proactive", "/主动发送帮助", "借 bot 发消息、文件、合并转发"),
-    ("send_dead_letter", "/发送死信", "查看并放行卡住的投递（只能私聊）"),
-    ("approval", "/审批 同意 <ID> [时长]", "处理审批；时长如 2h、30分钟、单次，自己发起的请求同意后这段时间免审，写「永久」就一直免审到收回（只能私聊）"),
-    ("approval", "/审批 收回", "收回你名下生效中的免审授权（只能私聊）"),
+    management_commands.HELP_DEAD_LETTER,
+    ("approval", *approval_receipts.DECIDE_HELP),
+    ("approval", *approval_receipts.REVOKE_HELP),
 )
 
 
 def _help_text(event: Any) -> str:
     """按调用者实际拿得到的能力过滤命令表。"""
-    lines = [f"{usage} —— {desc}" for cap, usage, desc in _COMMAND_CATALOG if not cap or permissions._can(cap, event)]
-    if not lines:
-        return "你当前没有可用命令。"
-    return "【可用命令】\n" + "\n".join(lines) + "\n\n功能入口：/群协作帮助、/任务、/提醒列表、/资料。\n命令都要以 / 开头，不带斜杠的话我会当成普通聊天。"
+    return command_help(management_commands.help_lines(_COMMAND_CATALOG, permissions._gate(event)))
 
 
 async def _maybe_handle_help_command(*, event: Event, user_text: str) -> str | None:
@@ -64,15 +56,31 @@ async def _maybe_handle_help_command(*, event: Event, user_text: str) -> str | N
 
 
 async def _maybe_handle_private_only_in_group(*, event: Event, user_text: str) -> str | None:
-    """群里命中「只能私聊」的命令时说清楚，别默默丢给模型烧一轮。
+    """群里命中「只能私聊」的命令时说清楚；没这项能力的人拿到 None，照常走聊天。"""
+    return management_commands.dead_letter_private_only(
+        user_text, gate=permissions._gate(event), exposes="真实群号和 QQ 号",
+    )
 
-    没这项能力的人拿到 None，照常走聊天 —— 提示本身也会暴露命令存在。
-    """
-    if not _DEAD_LETTER_RE.match((user_text or "").strip()):
+
+_UNNAMED_ALIASES = ("UserUnknown", "Anon")
+
+
+async def _maybe_handle_identity_binding_command(
+    *, event: Event, user_text: str, conversation_key: str = "",
+) -> str | None:
+    """跨渠道认人，谁都能用。conversation_key 是这次私聊的稳定会话键；群里不给，只回一句去私聊。"""
+    # 取别名会给头一回见的人登记一个：不是这条指令就别碰。
+    if identity_binding.parse(user_text) is None:
         return None
-    if not permissions._can("send_dead_letter", event):
-        return None
-    return "死信清单里有真实群号和 QQ 号，只在私聊里出。私聊我发 /发送死信。"
+    alias = identity._event_user_alias(event)
+    return await identity_binding.handle(
+        state._adapter.client,
+        text=user_text,
+        # 匿名身份不可核验且按天轮换，认下来等于把一串不相干的人认成同一个。
+        alias="" if alias.startswith(_UNNAMED_ALIASES) else alias,
+        conversation_key=conversation_key,
+        is_private=bool(conversation_key),
+    )
 
 
 def _drawtools_help_text() -> str:
@@ -151,199 +159,20 @@ async def _maybe_handle_model_command(
     event: Event,
     user_text: str,
 ) -> str | None:
-    """处理 QQ 管理员 /切换模型 <模型名> 命令，切换全局主模型。
-
-    返回回复文本；None 表示不是本命令。切换通过 Supervisor 的
-    POST /v1/config/openai 实时写入 config/models.yaml；Engine 每次处理任务
-    前都会重新拉取该配置（fetch_openai_secret），因此无需重启服务。
-    """
-    text = (user_text or "").strip()
-    if not text:
-        return None
-
-    if state._adapter.client is None:
-        # 不是本命令时返回 None；确实是本命令但客户端未就绪时才提示。
-        if common._MODEL_SWITCH_RE.match(text) or common._MODEL_SHOW_RE.match(text):
-            return "Clonoth Agent 尚未初始化，请稍后重试。"
-        return None
-
-    allowed = permissions._can("model", event)
-
-    # 查看当前模型 / 帮助（仅管理员，避免向普通用户暴露底层模型名）。
-    if common._MODEL_SHOW_RE.match(text):
-        if not allowed:
-            return permissions._capability_denial("model", event, "模型命令仅限 Clonoth 管理员使用。")
-        try:
-            cfg = await state._adapter.client.get_openai_config()
-        except Exception as exc:
-            common.logger.warning("get openai config failed: %s", exc, exc_info=True)
-            return f"❌ 获取当前模型失败：{exc}"
-        return (
-            f"ℹ️ 当前 model → {cfg.model or '(未设置)'}\n"
-            "切换：/切换模型 <模型名>"
-        )
-
-    switch_match = common._MODEL_SWITCH_RE.match(text)
-    if switch_match:
-        if not allowed:
-            # 不向非管理员暴露切换能力。
-            return permissions._capability_denial("model", event, "模型命令仅限 Clonoth 管理员使用。")
-        model_name = switch_match.group(1).strip()
-        # 去掉可能的包裹引号/反引号。
-        model_name = model_name.strip("`\"'").strip()
-        if not model_name:
-            return "用法：/切换模型 <模型名>"
-        try:
-            out = await state._adapter.client.update_openai_config(model=model_name)
-        except Exception as exc:
-            common.logger.warning("switch global model failed: %s", exc, exc_info=True)
-            return f"❌ 切换失败：{exc}"
-        new_model = ""
-        try:
-            new_model = str((out or {}).get("openai", {}).get("model") or "").strip()
-        except Exception:
-            new_model = ""
-        common.logger.info("QQ admin %s switched global model -> %s", getattr(event, "user_id", ""), new_model or model_name)
-        return f"✅ model → {new_model or model_name}"
-
-    return None
-
-
-_STICKER_HELP = (
-    "表情包库命令：\n"
-    "1) /表情包 统计\n"
-    "2) /表情包 列表 或 /表情包 列表 30\n"
-    "3) /表情包 待审 —— 看还没过筛的\n"
-    "4) /表情包 通过 名字 —— 待审转入库\n"
-    "5) /表情包 丢弃 名字 —— 丢掉并记住，同一张不会再收\n"
-    "6) /表情包 删除 名字 —— 彻底删，之后还能被重新收\n"
-    "7) /表情包 改名 旧名 新名\n"
-    "8) /表情包 标签 名字 开心,猫\n"
-    "9) /表情包 重打标 或 /表情包 重打标 失败\n"
-    "10) /表情包 备份\n"
-    "提示：AI 发表情包和发收藏表情用的是同一个 [表情:名称]；开关在控制台的表情包页。"
-)
-
-
-def _sticker_line(row: Any) -> str:
-    tags = "、".join(row.tags[:5]) or "还没打标"
-    return f"{row.name}（{tags}）"
-
-
-def _find_sticker(store: Any, token: str) -> Any:
-    """先按名字找，找不到再当哈希前缀。名字是给人用的，哈希是给出问题时兜底的。"""
-    row = store.by_name(token)
-    if row is not None:
-        return row
-    token = token.strip().lower()
-    if len(token) < 6:
-        return None
-    return next((item for item in store.browse(limit=500) if item.sha256.startswith(token)), None)
+    """/当前模型 和 /切换模型 <模型名>；None 表示不是本命令。"""
+    return await management_commands.model(
+        user_text, gate=permissions._gate(event), client=state._adapter.client,
+    )
 
 
 async def _maybe_handle_sticker_command(
     *, event: Event, user_text: str,
 ) -> str | None:
     """处理表情包库管理命令；返回回复文本，None 表示不是命令。"""
-    match = common._STICKER_RE.match((user_text or "").strip())
-    if match is None:
-        return None
-    rest = (match.group(1) or "").strip()
-    if not rest or rest in ("帮助", "help", "?", "？"):
-        return _STICKER_HELP
-
-    store = emotes._sticker_store_handle()
-    if store is None:
-        return "表情包库打不开，去看看 bot 日志。"
-    head, _, tail = rest.partition(" ")
-    tail = tail.strip()
-
-    if head in ("统计", "状态"):
-        counts = store.counts()
-        return (
-            f"在库 {counts['library']} 张，其中 {counts['usable']} 张可用；"
-            f"待审 {counts['pending']}，已弃 {counts['discarded']}，"
-            f"等打标 {counts['awaiting_caption']}。"
-        )
-
-    if head in ("列表", "待审"):
-        state = STATE_LIBRARY if head == "列表" else STATE_PENDING
-        try:
-            limit = min(max(int(tail), 1), 50) if tail else 20
-        except ValueError:
-            limit = 20
-        rows = store.browse(state=state, limit=limit)
-        if not rows:
-            return "待审池是空的。" if state == STATE_PENDING else "图库里还没有图。"
-        return "\n".join([f"共 {len(rows)} 张：", *(_sticker_line(row) for row in rows)])
-
-    allowed = permissions._can("custom_face", event)
-    if not allowed:
-        return permissions._capability_denial("custom_face", event, "表情包库的写操作仅限 Clonoth 管理员。")
-
-    if head == "重打标":
-        queued = store.reset_captions(only_failed=tail in ("失败", "failed"))
-        return f"已把 {queued} 张排进打标队列，后台慢慢跑。"
-
-    if head == "备份":
-        from stickers.backup import export_library
-
-        try:
-            result = await asyncio.to_thread(export_library, Path(CLONOTH_WORKSPACE))
-        except Exception as exc:
-            common.logger.warning("表情包备份失败", exc_info=True)
-            return f"备份失败：{exc}"
-        return f"已备份 {result.stickers} 条记录、{result.images} 张图到 {result.path.name}。"
-
-    if not tail:
-        return f"这个命令要带名字。{_STICKER_HELP}"
-
-    if head == "改名":
-        old, _, new = tail.partition(" ")
-        row = _find_sticker(store, old.strip())
-        if row is None:
-            return f"没找到：{old}"
-        if not new.strip():
-            return "要给新名字。"
-        return f"已改名为：{store.rename(row.sha256, new.strip())}"
-
-    if head == "标签":
-        name, _, raw = tail.partition(" ")
-        row = _find_sticker(store, name.strip())
-        if row is None:
-            return f"没找到：{name}"
-        tags = [item.strip() for item in re.split(r"[,，、\s]+", raw) if item.strip()]
-        if not tags:
-            return "要给至少一个标签。"
-        store.set_manual_tags(row.sha256, tags, override=True)
-        return f"{row.name} 的标签已改为：{'、'.join(tags)}（人工标签覆盖自动标签）"
-
-    row = _find_sticker(store, tail)
-    if row is None:
-        return f"没找到：{tail}"
-
-    if head == "通过":
-        from stickers.collect import accept_pending
-
-        if not accept_pending(Path(CLONOTH_WORKSPACE), store, row.sha256):
-            return f"{row.name} 不在待审池里。"
-        return f"{row.name} 已入库，打完标就能用。"
-
-    if head == "丢弃":
-        from stickers.collect import drop_sticker_file
-
-        drop_sticker_file(Path(CLONOTH_WORKSPACE), row.rel_path)
-        store.discard(row.sha256)
-        return f"已丢弃 {row.name}，同一张图不会再被收进来。"
-
-    if head == "删除":
-        from stickers.collect import drop_sticker_file
-
-        drop_sticker_file(Path(CLONOTH_WORKSPACE), row.rel_path)
-        store.forget(row.sha256)
-        return f"已删除 {row.name}。它再出现在群里还会被重新收。"
-
-    return _STICKER_HELP
+    return await management_commands.sticker(
+        user_text, gate=permissions._gate(event),
+        open_store=emotes._sticker_store_handle, workspace=Path(CLONOTH_WORKSPACE),
+    )
 
 
 async def _maybe_handle_custom_face_command(
@@ -557,25 +386,7 @@ async def _maybe_handle_custom_face_command(
     return None
 
 
-# 命令别名：群聊里直接清当前群；私聊里列可清理群名或按群名清指定群。
-_CLEAR_GROUP_MEMORY_RE = common._cmd_re(
-    ("清除群记忆", "清空群记忆", "清理群记忆", "清除群聊记忆", "清空群聊记忆", "清理群聊记忆"), common._CMD_REST,
-)
-
-
-def _parse_clear_group_memory_command(text: str) -> Optional[str]:
-    """识别 /清除群记忆 命令。返回目标群引用（可为空字符串表示当前群/需列表）。
-
-    返回 None 表示不是本命令。返回 "" 表示命令无参数；返回非空字符串表示
-    管理员显式指定了群名/群号。
-    """
-    raw = str(text or "").strip()
-    if not raw:
-        return None
-    match = _CLEAR_GROUP_MEMORY_RE.match(raw)
-    if match is None:
-        return None
-    return match.group(1).strip()
+_CLEAR_GROUP_MEMORY_RE = management_commands.CLEAR_GROUP_MEMORY_RE
 
 
 def _conversation_memory_namespace_for_group(group_id: int) -> str:
@@ -591,47 +402,10 @@ def _conversation_memory_namespace_for_group(group_id: int) -> str:
 
 
 def _clear_group_memory_namespace(group_id: int) -> tuple[bool, int]:
-    """删除指定群的 memory namespace 目录及其命中缓存条目。
-
-    返回 (是否存在过目录, 删除的 memory book 文件数)。删除后只摘掉这个 namespace
-    的命中记录，不再整份删掉全局 .hit_cache.json 抹平其他群的命中。
-    """
-    namespace = _conversation_memory_namespace_for_group(group_id)
-    if not namespace:
-        # 空串拼出来就是 data/memory 根目录，删下去是所有会话的记忆。
-        return False, 0
-    mem_root = Path(CLONOTH_WORKSPACE) / "data" / "memory"
-    ns_dir = mem_root / namespace
-    deleted_books = 0
-    existed = ns_dir.exists() and ns_dir.is_dir()
-    if existed:
-        try:
-            deleted_books = len(memory_book_files(ns_dir))
-        except Exception:
-            deleted_books = 0
-        import shutil as _shutil
-        try:
-            _shutil.rmtree(ns_dir)
-        except Exception:
-            common.logger.exception("remove memory namespace failed: %s", ns_dir)
-            existed = False
-    # engine 侧的 catalog 缓存靠它自己 2 秒的 TTL 过期。这里不能 import 它来 invalidate：
-    # engine worker 是独立进程，import 只会在 bot 进程里新建一份空缓存对象，
-    # 操作它等于什么都没做（而且会把整条 engine 依赖链拉进 NoneBot 进程）。
-    _prune_hit_cache_for_namespace(namespace)
-    return existed, deleted_books
-
-
-def _prune_hit_cache_for_namespace(namespace: str) -> None:
-    """删掉这个 namespace 在 .hit_cache.json 里的命中记录。
-
-    命中缓存是全局一个文件，整份删掉会把其他群的「最近命中」一起抹平，
-    之后 14 天扫除只能按 updated_at 判龄，老而常被召回的条目会被误删。
-    """
-    try:
-        prune_namespace_hits(Path(CLONOTH_WORKSPACE), namespace)
-    except Exception:
-        common.logger.debug("prune hit cache failed", exc_info=True)
+    """删除指定群的记忆目录及其命中记录。返回 (是否存在过目录, 删除的记忆本数)。"""
+    return management_commands.clear_memory_namespace(
+        Path(CLONOTH_WORKSPACE), _conversation_memory_namespace_for_group(group_id),
+    )
 
 
 async def _clearable_group_targets(bot: Bot) -> list[models.ProactiveTarget]:
@@ -642,14 +416,10 @@ async def _clearable_group_targets(bot: Bot) -> list[models.ProactiveTarget]:
 async def _clear_group_memory_list_text(bot: Bot) -> str:
     """生成私聊场景下"可清理群记忆"的群名列表提示。"""
     groups = await _clearable_group_targets(bot)
-    names = [identity._sanitize_name(t.label, max_len=30) for t in groups if t.label]
-    body = "、".join(names[:80]) if names else "（无；需配置 CLONOTH_ALLOWED_GROUPS 或 get_group_list 可用）"
-    return (
-        "【可清理群记忆的群】\n"
-        + body
-        + "\n\n用法：/清除群记忆 <群名>\n"
-        "例如：/清除群记忆 " + (names[0] if names else "某群")
-        + "\n提示：群名可用 get_group_list 中的群名或配置别名；也可用 /清除群记忆 群号"
+    return management_commands.clearable_groups_text(
+        [identity._sanitize_name(t.label, max_len=30) for t in groups if t.label],
+        empty="（无；需配置 CLONOTH_ALLOWED_GROUPS 或 get_group_list 可用）",
+        tip="群名可用 get_group_list 中的群名或配置别名；也可用 /清除群记忆 群号",
     )
 
 
@@ -666,21 +436,18 @@ async def _maybe_handle_clear_group_memory_command(
     - 任意场景带参数（群名/群号）：解析目标群并清空其记忆。
     没有这项能力的人一律拒绝，且不暴露命令能力细节。
     """
-    target_ref = _parse_clear_group_memory_command(user_text)
+    target_ref = management_commands.clear_group_memory_target(user_text)
     if target_ref is None:
         return None
     if not permissions._can("clear_memory", event):
-        return permissions._capability_denial("clear_memory", event, "该请求不可用。")
+        return permissions._capability_denial("clear_memory", event, management_commands.UNAVAILABLE)
     requester = permissions._requester(event)
 
     # 无参数：群聊直接清当前群；私聊给出可清理列表。
     if not target_ref:
         group_id = permissions._as_qq_id(getattr(event, "group_id", None))
         if group_id is not None:
-            existed, count = _clear_group_memory_namespace(group_id)
-            if existed:
-                return f"已清空当前群的记忆（删除 {count} 个记忆本）。"
-            return "当前群没有可清理的记忆（记忆目录为空或从未生成）。"
+            return management_commands.current_group_cleared(*_clear_group_memory_namespace(group_id))
         scope_denied = capability.scope_deny_reason("clear_memory", requester, None)
         if scope_denied:
             # 私聊里没有「本群」，群主的作用域为空；这份清单也不该给他看。
@@ -700,14 +467,12 @@ async def _maybe_handle_clear_group_memory_command(
     scope_denied = proactive._target_scope_denied("clear_memory", requester, target)
     if scope_denied:
         return scope_denied
-    existed, count = _clear_group_memory_namespace(int(target.target_id))
-    label = identity._sanitize_name(target.label, max_len=40)
-    if existed:
-        return f"已清空群「{label}」的记忆（删除 {count} 个记忆本）。"
-    return f"群「{label}」没有可清理的记忆（记忆目录为空或从未生成）。"
+    return management_commands.named_group_cleared(
+        identity._sanitize_name(target.label, max_len=40), *_clear_group_memory_namespace(int(target.target_id)),
+    )
 
 
-_DREAM_RE = common._cmd_re(("整理记忆", "记忆整理", "整理一下记忆", "dream"))
+_DREAM_RE = management_commands.DREAM_RE
 
 
 async def _maybe_handle_dream_command(
@@ -716,59 +481,13 @@ async def _maybe_handle_dream_command(
     user_text: str,
     conversation_key: str,
 ) -> str | None:
-    """处理 /整理记忆：手动跑一次记忆整理。
-
-    整理要几分钟，这里只等到「已受理」；摘要由引擎跑完后推回本会话。
-    """
-    if not _DREAM_RE.match((user_text or "").strip()):
-        return None
-    if not permissions._can("dream", event):
-        return permissions._capability_denial("dream", event, "该请求不可用。")
-    if state._adapter.client is None:
-        return "Clonoth Agent 尚未初始化，请稍后重试。"
-
-    try:
-        out = await state._adapter.client.run_dream_now(notify_conversation_key=conversation_key)
-    except Exception as exc:
-        common.logger.warning("trigger dream failed: %s", exc, exc_info=True)
-        return f"❌ 触发整理失败：{exc}"
-
-    status = str((out or {}).get("status") or "")
-    if status == "started":
-        return "已开始整理记忆，跑完把摘要发这儿。通常要几分钟。"
-    if status == "busy":
-        return "上一轮整理还在跑，等它结束再来。"
-    return "引擎没接住这次触发（任务通道不可用），看一下服务状态。"
+    """处理 /整理记忆：手动跑一次记忆整理，摘要由引擎跑完后推回本会话。"""
+    return await management_commands.dream(
+        user_text, gate=permissions._gate(event), client=state._adapter.client, conversation_key=conversation_key,
+    )
 
 
-_DEAD_LETTER_RE = common._cmd_re(("发送死信", "投递死信"), common._CMD_REST)
-
-
-_DEAD_LETTER_CLEAR_RE = re.compile(r"^(?:清理|清除|放行)\s*(\S+)$")
-
-
-_DEAD_LETTER_ALL_WORDS = frozenset({"全部", "所有", "all"})
-
-
-_DEAD_LETTER_LIST_LIMIT = 20
-
-
-def _parse_dead_letter_command(text: str) -> tuple[str, str] | None:
-    """解析 /发送死信 命令，返回 (动作, 参数)；不是本命令返回 None。"""
-    match = _DEAD_LETTER_RE.match(str(text or "").strip())
-    if not match:
-        return None
-    tail = match.group(1).strip()
-    if not tail:
-        return ("list", "")
-    clear_match = _DEAD_LETTER_CLEAR_RE.match(tail)
-    if not clear_match:
-        # 「发送死信吧」这类尾串不是编号，回用法提示而不是拿它去查记录。
-        return ("unknown", tail)
-    arg = clear_match.group(1).strip()
-    if arg in _DEAD_LETTER_ALL_WORDS:
-        return ("clear_all", "")
-    return ("clear", arg)
+_DEAD_LETTER_RE = management_commands.DEAD_LETTER_RE
 
 
 def _dead_letter_target_label(key: str) -> str:
@@ -781,59 +500,9 @@ def _dead_letter_target_label(key: str) -> str:
     return "未知目标"
 
 
-def _format_dead_letter_lines(claims: list[AmbiguousClaim]) -> str:
-    lines = []
-    for claim in claims:
-        when = dt.datetime.fromtimestamp(claim.updated).strftime("%m-%d %H:%M")
-        lines.append(f"{claim.handle} {_dead_letter_target_label(claim.key)} {when} {claim.last_error[:60]}")
-    return "\n".join(lines)
-
-
 async def _maybe_handle_dead_letter_command(*, event: Event, user_text: str) -> str | None:
-    """处理 /发送死信 命令：无参数列出死信，带「清理 <编号>」放行一条。
-
-    只挂在私聊入口：清单里带真实群号，群里打出来等于把别的群号广播给群成员。
-    """
-    parsed = _parse_dead_letter_command(user_text)
-    if parsed is None:
-        return None
-    if not permissions._can("send_dead_letter", event):
-        return permissions._capability_denial("send_dead_letter", event, "该请求不可用。")
-    action, arg = parsed
-    if action == "unknown":
-        return "用法：/发送死信 查看卡住的投递；/发送死信 清理 <编号> 放行一条；/发送死信 清理 全部。"
-    if action == "list":
-        claims = await state._adapter.outbound_idempotency.ambiguous_claims(limit=_DEAD_LETTER_LIST_LIMIT)
-        total = await state._adapter.outbound_idempotency.ambiguous_count()
-        if not claims:
-            return "当前没有卡住的投递记录。"
-        header = f"【卡住的投递（共 {total} 条，显示前 {_DEAD_LETTER_LIST_LIMIT} 条）】"
-        usage = (
-            "放行：/发送死信 清理 <编号>；全部放行：/发送死信 清理 全部\n"
-            "放行等于承认这条消息平台可能已经收到过，之后同样内容再发一次就会重复。"
-        )
-        return f"{header}\n{_format_dead_letter_lines(claims)}\n\n{usage}"
-    if action == "clear_all":
-        count = await state._adapter.outbound_idempotency.clear_all_ambiguous()
-        common.logger.warning(
-            "onebot_dead_letter_cleared",
-            extra={"idempotency_key": "*", "operator": str(getattr(event, "user_id", "")), "count": count},
-        )
-        return f"已放行 {count} 条。其中任意一条都可能已经送到过，重发会重复。"
-    candidates = [
-        claim for claim in await state._adapter.outbound_idempotency.ambiguous_claims(limit=0)
-        if claim.handle.startswith(arg)
-    ]
-    if not candidates:
-        return "没有这个编号的记录，可能已到期自动放行。"
-    if len(candidates) > 1:
-        return "编号不唯一，请多输几位。"
-    claim = candidates[0]
-    if not await state._adapter.outbound_idempotency.clear_ambiguous(claim.key):
-        return "没有这个编号的记录，可能已到期自动放行。"
-    common.logger.warning(
-        "onebot_dead_letter_cleared",
-        extra={"idempotency_key": claim.key, "operator": str(getattr(event, "user_id", ""))},
+    """处理 /发送死信。只挂在私聊入口：清单里带真实群号，群里打出来等于把别的群号广播给群成员。"""
+    return await management_commands.dead_letter(
+        user_text, gate=permissions._gate(event),
+        store=state._adapter.outbound_idempotency, label_of=_dead_letter_target_label,
     )
-    label = _dead_letter_target_label(claim.key)
-    return f"已放行 {claim.handle}（{label}）。这条消息平台可能已经收到过，同样内容再发一次就会重复。"

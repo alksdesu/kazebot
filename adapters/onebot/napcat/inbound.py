@@ -19,7 +19,8 @@ from ..config import (
     GROUP_TRIGGER_MODES,
     SECRET_CONFIG_WARNINGS,
 )
-from adapters._shared import capability
+from adapters._shared import capability, inbound_text, response_policy
+from adapters._shared.attachment_policy import IMAGE_UNBOUND_HINT
 from adapters._shared.trigger_policy import (
     PRESENCE_ABSENT,
     PRESENCE_PRESENT,
@@ -32,6 +33,7 @@ from adapters._shared.trigger_policy import (
     evaluate as trigger_evaluate,
     matched_prefix,
     observe as trigger_observe,
+    strip_trigger_prefix,
     with_group_settings,
 )
 from ..live_config import live
@@ -456,7 +458,7 @@ async def _judge_llm_intent(
     lines = [entry for entry in list(state._adapter.group_history[group_id]) if not exclude_seq or entry.seq != exclude_seq]
     context_lines = [entry.text for entry in lines[-limit:]] if limit > 0 else []
     metadata = state._adapter.features.coordinator.metadata(state._adapter.features.actor(bot, event)) if state._adapter.features.available else {}
-    if metadata.get("policy", {}).get("settings", {}).get("response_policy_enabled"):
+    if response_policy.enabled(metadata):
         reactions = output_guide._reaction_section(CHANNEL_GROUP)
         if reactions is not None:
             context_lines.append(reactions.text)
@@ -488,11 +490,7 @@ def _is_direct_bot_interaction(event: GroupMessageEvent, bot: Bot, text: str) ->
 
 
 def _strip_trigger_prefix(text: str) -> str:
-    value = (text or "").strip()
-    for prefix in live.trigger_prefixes_strippable:
-        if value.startswith(prefix):
-            return value[len(prefix):].strip() or value
-    return value
+    return strip_trigger_prefix(text, live.trigger_prefixes_strippable)
 
 
 def _warn_startup_config() -> None:
@@ -597,24 +595,13 @@ async def _auto_like_user(bot: Bot, user_id: int) -> None:
         common.logger.debug("send_like failed for user=%s", user_id, exc_info=True)
 
 
-_REPLY_REQUEST = "请根据以上上下文，执行当前用户的指令并给出回复。"
-# 主动插话的尾句。只说「没人叫你」，字数和交付方式由 engine 在同一条消息末尾补上，这里再写会和它打架。
-_INTERJECT_REQUEST = "没人叫你，这是你在群里看到的一句。想搭话就自然接一句短的。"
+_REPLY_REQUEST = inbound_text.REPLY_REQUEST
+_INTERJECT_REQUEST = inbound_text.INTERJECT_REQUEST
 
 
-def _as_direct_request(text: str) -> str:
-    """排队时插话那件并进了正式请求：最后那句换回执行指令。"""
-    head, found, tail = text.rpartition(_INTERJECT_REQUEST)
-    return f"{head}{_REPLY_REQUEST}{tail}" if found else text
-
-
-def _quote_block(reply_context: str) -> List[str]:
-    return ["【当前消息引用】", reply_context] if reply_context else []
-
-
-def _request_line(name: str, user: str, text: str) -> str:
-    """【当前用户指令】里的那一行：显示名（别名）: 原话，三样都已匿名。"""
-    return f"{name}（{user}）: {text}"
+_as_direct_request = inbound_text.as_direct_request
+_quote_block = inbound_text.quote_block
+_request_line = inbound_text.request_line
 
 
 def _request_text(event: Event, user_text: str) -> str:
@@ -628,9 +615,7 @@ def _request_text(event: Event, user_text: str) -> str:
     return _request_line(name, user, anonymize._anonymize_text_for_ai(text))
 
 
-def _merge_text(quote: List[str], instruction: str) -> str:
-    """排队合并时追加的那段：这条自己的引用块和指令行。"""
-    return "\n".join([*quote, *([""] if quote else []), instruction])
+_merge_text = inbound_text.merge_segment
 
 
 async def _build_inbound_text(
@@ -661,7 +646,7 @@ async def _build_inbound_text(
     current_name = anonymize._anonymize_text_for_ai(identity._event_display_name(event))
     now = dt.datetime.now(common._CST).strftime("%Y-%m-%d %H:%M CST")
 
-    parts: List[str] = ["【群聊上下文记录】"]
+    parts: List[str] = [inbound_text.HISTORY_HEADING]
     if lost > 0:
         # 不说这一句，模型会把中间断掉的一段群聊当连续的推理。
         parts.append(f"（此前 {lost} 条群消息超出缓存上限，未包含在内）")
@@ -682,10 +667,10 @@ async def _build_inbound_text(
     parts.extend([
         "",
         f"当前时间: {now}",
-        "【当前用户身份】",
+        inbound_text.IDENTITY_HEADING,
         *identity._user_identity_lines(event, current_name),
         "",
-        "【当前用户指令】",
+        inbound_text.REQUEST_HEADING,
         instruction,
         "",
         _INTERJECT_REQUEST if ambient else _REPLY_REQUEST,
@@ -718,7 +703,7 @@ async def _build_draw_direct_inbound_text(event: Event, user_text: str, is_dm: b
         f"当前时间: {now}",
         f"来源: QQ{target} / /生图 直达命令",
         "",
-        "【当前用户身份】",
+        inbound_text.IDENTITY_HEADING,
         *identity._user_identity_lines(event, name),
         "",
         "【绘图请求】",
@@ -746,10 +731,10 @@ async def _build_private_inbound_text(
     instruction = _request_line(name, user, text)
     parts.extend([
         "",
-        "【当前用户身份】",
+        inbound_text.IDENTITY_HEADING,
         *identity._user_identity_lines(event, name),
         "",
-        "【当前用户指令】",
+        inbound_text.REQUEST_HEADING,
         instruction,
         "",
         _REPLY_REQUEST,
@@ -758,9 +743,7 @@ async def _build_private_inbound_text(
 
 
 # 拿不到可确认的图片时必须显式禁止模型从历史里猜，否则它会编出一张不存在的图。
-_IMAGE_UNBOUND_HINT = (
-    "当前消息或引用链未能绑定到可确认的图片；不得从聊天历史猜测图片内容，请让用户重新发送或直接引用原图。"
-)
+_IMAGE_UNBOUND_HINT = IMAGE_UNBOUND_HINT
 
 
 # 绘图节点只按文字出图，参考图用不上；丢弃时当场告知，别让用户以为图被采纳。

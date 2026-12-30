@@ -236,7 +236,7 @@ class TestTheBotMigratesBeforeItConnects:
         assert _run_entry(tmp_path, _FAILING_LAYOUT)["code"] == CONFIG_ERROR_EXIT_CODE
 
     def test_the_platform_is_checked_first_and_then_the_layout(self, tmp_path: Path) -> None:
-        # 一个实例只跑一个平台，声明的不是 QQ 就不该去动它的配置。
+        # 实例声明的渠道里没有 QQ，就不该去动它的配置。
         result = _run_entry(tmp_path, _FULL_MAIN)
 
         assert result["calls"] == ["platform", "layout"]

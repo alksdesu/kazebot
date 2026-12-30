@@ -13,13 +13,22 @@ export interface ChannelDescriptor {
   hashed: boolean;
 }
 
+/** 账号的写法：一串数字号码，还是平台发的不透明 ID。 */
+export type IdShape = 'numeric' | 'string';
+
+/** 平台声明了这个钩子，控制台才能替它登录、切号、取二维码。 */
+export const ACCOUNT_OPS_HOOK = 'account_ops';
+
 export interface PlatformDescriptor {
   id: string;
   displayName: string;
   /** 称呼这个平台的用户时用的前缀，比如提醒署名「QQ 12345」。 */
   shortName: string;
+  idShape: IdShape;
   channels: ChannelDescriptor[];
   hasConfig: boolean;
+  /** 平台声明的钩子名。 */
+  hooks: string[];
   /** 平台进程的入口脚本（相对工作区），提示人去服务器上找哪个进程时用。 */
   entrypoints: string[];
   /** 适配进程要连上的那一端，连接卡片上这么称呼它；空串时叫「平台」。 */
@@ -32,6 +41,7 @@ export const QQ_NAPCAT: PlatformDescriptor = {
   id: 'qq',
   displayName: 'QQ · NapCat',
   shortName: 'QQ',
+  idShape: 'numeric',
   channels: [
     { name: 'qq_group', kind: 'group', hashed: true },
     { name: 'qq_private', kind: 'private', hashed: true },
@@ -39,19 +49,25 @@ export const QQ_NAPCAT: PlatformDescriptor = {
     { name: 'qq_unknown', kind: 'other', hashed: true },
   ],
   hasConfig: true,
+  hooks: [
+    ACCOUNT_OPS_HOOK, 'console_schema', 'instance_env', 'known_accounts', 'maintenance', 'process_env', 'trigger_policy',
+  ],
   entrypoints: ['bot.py'],
   connectionPeer: 'NapCat',
   connectionHint: '检查 NapCat 登录与反向 WebSocket 地址',
 };
+
+/** 后端平台清单里飞书的 id。描述本身跟着清单来，不随包内置。 */
+export const FEISHU_ID = 'feishu';
 
 const BUILTIN_PLATFORMS: readonly PlatformDescriptor[] = [QQ_NAPCAT];
 
 export interface PlatformRegistryState {
   /** 认得的全部平台。认会话键前缀用全表：迁移过来的历史会话可能出自别的平台。 */
   platforms: readonly PlatformDescriptor[];
-  /** 本实例在跑的平台 id。清单还没到、或者旧版后端不给时是 null。 */
-  current: string | null;
-  /** 侧栏平台组要列的平台：知道本实例跑哪个就只列它，不知道就照旧全列。 */
+  /** 本实例在跑的渠道的平台 id，按声明的先后。清单还没到、或者后端没给时是 null。 */
+  runningIds: readonly string[] | null;
+  /** 侧栏平台组要列的平台：知道本实例跑哪几个就只列它们，不知道就照旧全列。 */
   running: readonly PlatformDescriptor[];
   /** 后端的清单到了，或者确定拿不到了。到之前认不出的平台页，可能只是清单还在路上。 */
   settled: boolean;
@@ -59,15 +75,17 @@ export interface PlatformRegistryState {
   error: string;
 }
 
-function runningOf(platforms: readonly PlatformDescriptor[], current: string | null): readonly PlatformDescriptor[] {
-  if (!current) return platforms;
-  const found = platforms.filter((platform) => platform.id === current);
-  // 后端说的平台不在它自己给的清单里，是后端的毛病；宁可多列，也不能让平台组一页都不剩。
+function runningOf(platforms: readonly PlatformDescriptor[], runningIds: readonly string[] | null): readonly PlatformDescriptor[] {
+  if (!runningIds) return platforms;
+  const found = runningIds
+    .map((id) => platforms.find((platform) => platform.id === id))
+    .filter((platform): platform is PlatformDescriptor => platform !== undefined);
+  // 后端说的平台一个都不在它自己给的清单里，是后端的毛病；宁可多列，也不能让平台组一页都不剩。
   return found.length ? found : platforms;
 }
 
-function makeState(platforms: readonly PlatformDescriptor[], current: string | null, settled: boolean): PlatformRegistryState {
-  return { platforms, current, running: runningOf(platforms, current), settled, error: '' };
+function makeState(platforms: readonly PlatformDescriptor[], runningIds: readonly string[] | null, settled: boolean): PlatformRegistryState {
+  return { platforms, runningIds, running: runningOf(platforms, runningIds), settled, error: '' };
 }
 
 let state: PlatformRegistryState = makeState(BUILTIN_PLATFORMS, null, false);
@@ -101,11 +119,6 @@ export function platformRegistryState(): PlatformRegistryState {
   return state;
 }
 
-/** 本实例在跑的平台 id，不知道时是 null。 */
-export function currentPlatformId(): string | null {
-  return state.current;
-}
-
 export function subscribePlatforms(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
@@ -114,12 +127,12 @@ export function subscribePlatforms(listener: () => void): () => void {
 }
 
 /** 换上后端公布的清单。空清单一律忽略：认不出通道会让整张会话列表退化成「会话」。 */
-export function adoptPlatforms(rows: readonly PlatformDescriptor[], current: string | null = null): void {
+export function adoptPlatforms(rows: readonly PlatformDescriptor[], runningIds: readonly string[] | null = null): void {
   if (!rows.length) {
     settlePlatforms('后端给的平台清单是空的');
     return;
   }
-  publish(makeState(rows, current, true));
+  publish(makeState(rows, runningIds, true));
 }
 
 /** 清单拿不到：接着用手上那份，不用再等了。error 是没读成的原因，页面拿它交代退回了内置的平台。 */
@@ -132,6 +145,10 @@ export function settlePlatforms(error = ''): void {
 
 export function resetPlatforms(): void {
   publish(makeState(BUILTIN_PLATFORMS, null, false));
+}
+
+export function hasAccountOps(platform: PlatformDescriptor): boolean {
+  return platform.hooks.includes(ACCOUNT_OPS_HOOK);
 }
 
 /** 接在「适配器进程」后面的入口脚本，写成「（bot.py）」；平台没声明时是空串。 */

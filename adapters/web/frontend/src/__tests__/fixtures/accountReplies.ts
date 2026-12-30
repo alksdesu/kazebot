@@ -1,10 +1,31 @@
 // 账号与多开接口的回包桩，字段照 supervisor 的回包给齐：客户端按形状读，桩缺一项就会被当成读不懂。
-import type { InstancePlan, InstanceProgress, ScopeMigration, ScopeStatus } from '../../api/supervisorClient';
+import { vi } from 'vitest';
+
+import type {
+  ConfigLiveState,
+  ConfigRawFile,
+  IdentityOverview,
+  InstancePlan,
+  InstanceProgress,
+  ScopeMigration,
+  ScopeStatus,
+} from '../../api/supervisorClient';
+
+export const NO_IDENTITY_LINKS: IdentityOverview = { persons: [], candidates: [] };
+export const ADAPTER_DOWN: ConfigLiveState = { published: false, file: { exists: false, mtime_ns: 0, size: 0 } };
+export const NO_CONFIG_FILE: ConfigRawFile = { content: '', hash: '', exists: false };
+
+/** 共享层和各渠道实况要读的几样照最素的回：没人认过、适配进程没在跑、配置文件还没有。传进来的得是 mock 过的客户端模块。 */
+export function quietSharedLayer(api: typeof import('../../api/supervisorClient')): void {
+  vi.mocked(api.getIdentityLinks).mockResolvedValue(NO_IDENTITY_LINKS);
+  vi.mocked(api.getPlatformState).mockResolvedValue(ADAPTER_DOWN);
+  vi.mocked(api.getPlatformRaw).mockResolvedValue(NO_CONFIG_FILE);
+}
 
 export function instancePlanReply(id: string, overrides: Partial<InstancePlan> = {}): InstancePlan {
   return {
     id, label: '', idx: 2, prefix: `/i/${id}`, ports: { napcat: 6103, onebot: 6104 },
-    workspace: `/srv/${id}`, platform: 'qq', account: '', ...overrides,
+    workspace: `/srv/${id}`, accounts: { qq: '' }, ...overrides,
   };
 }
 

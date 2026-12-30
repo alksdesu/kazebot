@@ -1,6 +1,6 @@
 """控制台的实例清单。
 
-多开时每个 bot 是一套独立进程，各自挂在自己的 URL 前缀下，靠这份共享文件互相看见；一个实例只跑一个平台、登一个号。
+多开时每个 bot 是一套独立进程，各自挂在自己的 URL 前缀下，靠这份共享文件互相看见；一个实例可以同时跑几个渠道，每个渠道登一个号。
 端口与序号的推导也在这里，shell 侧同样从这里取，两套算法漂移会让新实例静默抢占旧实例的端口。
 """
 from __future__ import annotations
@@ -12,7 +12,7 @@ import socket
 import threading
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Iterable, Literal, Mapping
 
 import yaml
 
@@ -90,32 +90,34 @@ def instances_file(workspace_root: Path) -> Path:
     return Path(workspace_root) / "config" / "instances.yaml"
 
 
-def _platform_account(entry: dict[str, Any]) -> tuple[str, str]:
-    """一条清单记着的平台和账号。
+def clean_accounts(raw: Any) -> dict[str, str]:
+    """「平台 id: 账号」洗成清单里的写法，顺序不变；还没登过的渠道账号是空串，不是映射的给空映射。"""
+    if not isinstance(raw, Mapping):
+        return {}
+    accounts: dict[str, str] = {}
+    for key, value in raw.items():
+        name = normalize_name(key)
+        if name:
+            accounts.setdefault(name, str(value or "").strip())
+    return accounts
 
-    读和写走同一套清洗：写进去的脏值读出来就不见了，写的一方却以为记上了。改造前的两种写法照样认：
-    实例名就是 QQ 号时的 uin，和一个实例挂几个平台时的 accounts 映射。映射里有几项时认 QQ 那一项，
-    改造前能挂多个平台的只有它；其余的是那时的遗留，这个实例已经不跑它们了。
+
+def _accounts(entry: Mapping[str, Any]) -> dict[str, str]:
+    """一条清单记着的各渠道账号。
+
+    读和写走同一套清洗：写进去的脏值读出来就不见了，写的一方却以为记上了。只能记一个平台时的写法照样认：
+    platform 加 account，和实例名就是 QQ 号时的 uin。一个渠道都认不出的是没声明平台的老实例，跑的是 QQ。
     """
+    accounts = clean_accounts(entry.get("accounts"))
+    if accounts:
+        return accounts
     platform = normalize_name(entry.get("platform"))
     account = str(entry.get("account") or "").strip()
-    if platform:
-        return platform, account
-    if account:
+    if platform or account:
         # 手改的清单只写了账号没写平台：按没声明平台的实例算，账号不能丢。
-        return DEFAULT_PLATFORM_ID, account
-    legacy = entry.get("accounts")
-    if isinstance(legacy, dict):
-        cleaned = {
-            normalize_name(key): str(value or "").strip()
-            for key, value in legacy.items()
-            if normalize_name(key) and str(value or "").strip()
-        }
-        if cleaned:
-            chosen = QQ_NAPCAT.id if QQ_NAPCAT.id in cleaned else next(iter(cleaned))
-            return chosen, cleaned[chosen]
+        return {platform or DEFAULT_PLATFORM_ID: account}
     uin = str(entry.get("uin") or "").strip()
-    return (QQ_NAPCAT.id, uin) if uin else (DEFAULT_PLATFORM_ID, "")
+    return {QQ_NAPCAT.id: uin} if uin else {DEFAULT_PLATFORM_ID: ""}
 
 
 def _is_index(value: Any) -> bool:
@@ -137,22 +139,21 @@ def _clean(entry: Any) -> dict[str, Any] | None:
         # 老清单没这个字段。根实例必然是序号 0；带前缀的推不出来，标 -1 让分配退回
         # 端口探测 —— 宁可多跳一个序号，也不能算出一个正在跑的实例的端口。
         idx = 0 if not path else -1
-    platform, account = _platform_account(entry)
     return {
         "id": instance_id,
         "label": str(entry.get("label") or "").strip() or instance_id,
         "path": path,
         "idx": idx,
-        "platform": platform,
-        "account": account,
+        "accounts": _accounts(entry),
     }
 
 
 def _stored(row: dict[str, Any]) -> dict[str, Any]:
-    """落盘的写法。QQ 实例另记一份 uin：退回改造前的版本时，那边只认这个字段，没有它整条会被丢掉。"""
-    stored = {key: row[key] for key in ("id", "label", "path", "idx", "platform", "account")}
-    if row["platform"] == QQ_NAPCAT.id and row["account"]:
-        stored["uin"] = row["account"]
+    """落盘的写法。登着 QQ 的另记一份 uin：退回只认它的老版本时，没有它整条会被丢掉。"""
+    stored = {key: row[key] for key in ("id", "label", "path", "idx")}
+    stored["accounts"] = dict(row["accounts"])
+    if row["accounts"].get(QQ_NAPCAT.id):
+        stored["uin"] = row["accounts"][QQ_NAPCAT.id]
     return stored
 
 
@@ -260,8 +261,11 @@ def instance_workspace(workspace_root: Path, row: dict[str, Any]) -> Path | None
     return data / row["id"]
 
 
-def _account_report(workspace: Path) -> dict[str, str] | None:
-    """实例自己上报的平台和账号。没有、读不懂、缺字段都是 None，回去用清单里记的。"""
+def _account_report(workspace: Path) -> tuple[str, dict[str, str]] | None:
+    """实例自己上报的 (实例名, 各渠道账号)。没有、读不懂、缺字段都是 None，回去用清单里记的。
+
+    只能报一个平台时的写法是 platform 加 account，两样都得有才算数。
+    """
     path = config_layout.instance_account_path(workspace)
     try:
         raw = config_layout.load_yaml_text(path.read_text(encoding="utf-8"))
@@ -272,22 +276,22 @@ def _account_report(workspace: Path) -> dict[str, str] | None:
         return None
     if not isinstance(raw, dict):
         return None
-    report = {
-        "id": str(raw.get("id") or "").strip(),
-        "platform": normalize_name(raw.get("platform")),
-        "account": str(raw.get("account") or "").strip(),
-    }
-    return report if all(report.values()) else None
+    instance_id = str(raw.get("id") or "").strip()
+    accounts = clean_accounts(raw.get("accounts"))
+    if not accounts:
+        platform, account = normalize_name(raw.get("platform")), str(raw.get("account") or "").strip()
+        accounts = {platform: account} if platform and account else {}
+    return (instance_id, accounts) if instance_id and accounts else None
 
 
 def _with_reported_accounts(workspace_root: Path, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """叠上各实例自己上报的账号：多开实例写不了数据根下的清单，换号只记在自己的工作区里，它说的才是现在登着的号。"""
+    """叠上各实例自己的上报：多开实例写不了数据根下的清单，跑哪几个渠道、各登着哪个号只记在自己的工作区里，它说的才是现在的。"""
     for row in rows:
         workspace = instance_workspace(workspace_root, row)
         report = _account_report(workspace) if workspace is not None else None
         # 名字对不上的不认：代码目录里那份可能是改名之前的主实例留下的。
-        if report is not None and report["id"] == row["id"]:
-            row["platform"], row["account"] = report["platform"], report["account"]
+        if report is not None and report[0] == row["id"]:
+            row["accounts"] = report[1]
     return rows
 
 
@@ -312,7 +316,7 @@ def load_instance_directory(workspace_root: Path) -> dict[str, Any]:
             continue
         seen.add(path)
         label = row["label"]
-        if not path and (label.isdecimal() or label == row["account"]):
+        if not path and (label.isdecimal() or label in row["accounts"].values()):
             label = "主实例"
         entries.append({"label": label, "path": path})
     if current not in seen:
@@ -335,7 +339,7 @@ def account_owner_in(
     return next(
         (
             row for row in rows
-            if (excused is None or row["path"] != excused) and row["platform"] == key and row["account"] == value
+            if (excused is None or row["path"] != excused) and row["accounts"].get(key) == value
         ),
         None,
     )
@@ -400,11 +404,11 @@ def save_instance(
     instance_id: str,
     label: str,
     idx: int,
-    platform: str = DEFAULT_PLATFORM_ID,
-    account: str = "",
+    accounts: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """登记一个实例。同名视为改写，不会留下两条；没给账号时留着原来记下的那个，平台换了就不留。
+    """登记一个实例和它跑的渠道，没说渠道的就是 QQ。同名视为改写，不会留下两条。
 
+    哪个渠道没给账号，就留着它原来记下的那个；这回没列出来的渠道连同它的号一起摘掉。
     清单读不懂时抛 InstanceDirectoryError，一个字节都不写。
     """
     instance_id = str(instance_id or "").strip()
@@ -413,19 +417,18 @@ def save_instance(
     # 读取时序号越界会被当成 -1，照写就成了读回来和写进去对不上的一条。
     if not _is_index(idx):
         raise ValueError(f"序号要在 0-{MAX_INDEX} 之间：{idx!r}")
-    platform_id = normalize_name(platform) or DEFAULT_PLATFORM_ID
+    declared = clean_accounts(accounts) or {DEFAULT_PLATFORM_ID: ""}
     path = instances_file(workspace_root)
     with _locked(path):
         rows = _read(path, mode="required")
         previous = next((r for r in rows if r["id"] == instance_id), None)
-        kept = previous["account"] if previous and previous["platform"] == platform_id else ""
+        kept = previous["accounts"] if previous else {}
         row = {
             "id": instance_id,
             "label": str(label or "").strip() or instance_id,
             "path": prefix_for(idx, instance_id),
             "idx": idx,
-            "platform": platform_id,
-            "account": str(account or "").strip() or kept,
+            "accounts": {platform: account or kept.get(platform, "") for platform, account in declared.items()},
         }
         rows = [r for r in rows if r["id"] != instance_id]
         rows.append(row)
@@ -434,53 +437,81 @@ def save_instance(
         return rows
 
 
-def _write_account_report(workspace_root: Path, instance_id: str, platform_id: str, account: str) -> None:
+def _write_account_report(workspace_root: Path, instance_id: str, accounts: Mapping[str, str]) -> None:
     config_layout.write_config_text(
         config_layout.instance_account_path(workspace_root),
-        yaml.safe_dump(
-            {"id": instance_id, "platform": platform_id, "account": account}, allow_unicode=True, sort_keys=False,
-        ),
+        yaml.safe_dump({"id": instance_id, "accounts": dict(accounts)}, allow_unicode=True, sort_keys=False),
     )
 
 
-def _mirror_account(path: Path, where: str, platform_id: str, account: str) -> None:
+def _same_accounts(left: Mapping[str, str], right: Mapping[str, str]) -> bool:
+    """顺序也算：渠道的先后是 .env 里声明的先后，控制台按它排。"""
+    return list(left.items()) == list(right.items())
+
+
+def _mirror_accounts(path: Path, where: str, accounts: Mapping[str, str]) -> None:
     """清单写得动时把上报同步进去，直接读文件的人也看得到。没同步上不要紧：读清单的人会叠上报。"""
     try:
         with _locked(path):
             rows = _read(path, mode="required")
             row = next((r for r in rows if r["path"] == where), None)
-            if row is None or (row["platform"], row["account"]) == (platform_id, account):
+            if row is None or _same_accounts(row["accounts"], accounts):
                 return
-            row["platform"], row["account"] = platform_id, account
+            row["accounts"] = dict(accounts)
             _write(path, rows)
     except (OSError, InstanceDirectoryError) as error:
         _log.warning("账号已记进本实例的上报文件，同步进清单 %s 失败：%s", path, error)
 
 
-def record_account(workspace_root: Path, *, prefix: str, platform_id: str, account: str) -> bool:
-    """本实例在它的平台上换了号，记下来，别的实例据此拦着同一个号双登。返回记下的号变没变。
+def _report_accounts(workspace_root: Path, prefix: str, revise: Callable[[dict[str, str]], dict[str, str]]) -> bool:
+    """按 revise 改本实例记着的各渠道账号。revise 拿到现在记的那份，给出改完的；返回变没变。
 
     记在自己工作区的上报文件里：多开实例的 systemd 沙箱只放开它自己的工作区，数据根下的清单它写不了，
     读清单的人会把上报叠上去。清单写得动（主实例）时顺带同步一份。单实例部署没有清单，什么也不做。
     上报写不进去抛 OSError，清单读不懂抛 InstanceDirectoryError：那就是真没记上，调用方得告诉人。
     """
     path = instances_file(workspace_root)
-    key, value = normalize_name(platform_id), str(account or "").strip()
-    if not key or not value or not path.is_file():
+    if not path.is_file():
         return False
     where = normalize_prefix(prefix)
     rows = _with_reported_accounts(workspace_root, _read(path, mode="required"))
     row = next((r for r in rows if r["path"] == where), None)
     if row is None:
         return False
-    # 清单里的平台是建实例时声明的；上报的对不上时以实例实际在跑的那个为准。
-    changed = (row["platform"], row["account"]) != (key, value)
+    accounts = revise(row["accounts"])
+    changed = not _same_accounts(accounts, row["accounts"])
     if changed:
-        _write_account_report(workspace_root, row["id"], key, value)
+        _write_account_report(workspace_root, row["id"], accounts)
     # 只读挂载上 access 也报不可写，免得去拿一把建不出来的锁。
     if os.access(path.parent, os.W_OK):
-        _mirror_account(path, where, key, value)
+        _mirror_accounts(path, where, accounts)
     return changed
+
+
+def record_account(workspace_root: Path, *, prefix: str, platform_id: str, account: str) -> bool:
+    """本实例在一个渠道上换了号，记下来，别的实例据此拦着同一个号双登。返回记下的号变没变。"""
+    key, value = normalize_name(platform_id), str(account or "").strip()
+    if not key or not value:
+        return False
+    return _report_accounts(workspace_root, prefix, lambda recorded: {**recorded, key: value})
+
+
+def record_platforms(
+    workspace_root: Path, *, prefix: str, platform_ids: Iterable[str], declared: Mapping[str, str] | None = None,
+) -> bool:
+    """本实例现在跑的就是这几个渠道，和记着的对不上就改过来。返回改没改。
+
+    清单里的渠道是建实例时声明的，之后手改 .env 加减渠道它不知道，以实例实际在跑的为准：
+    认得的号留着，撤掉的渠道连同它的号一起摘掉。declared 是账号写在 .env 里的那几个渠道的号：
+    它们没有登录这一步，没人替它们记，照 .env 写的记上。
+    """
+    running = [name for name in dict.fromkeys(map(normalize_name, platform_ids)) if name]
+    if not running:
+        return False
+    given = clean_accounts(declared)
+    return _report_accounts(
+        workspace_root, prefix, lambda recorded: {name: given.get(name) or recorded.get(name, "") for name in running},
+    )
 
 
 def remove_instance(workspace_root: Path, instance_id: str) -> list[dict[str, Any]]:

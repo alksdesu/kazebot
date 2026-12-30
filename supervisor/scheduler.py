@@ -128,7 +128,10 @@ def check_schedules_text(text: str) -> list[str]:
 
 
 def rekey_schedules(path: Path, rekey: ConversationRekey, *, apply: bool) -> RekeyCount:
-    """定时任务跟着会话走：到点按新会话键注入，旧键在平台的路由表里已经查不到真实会话。"""
+    """定时任务跟着会话走：到点按新会话键注入，旧键在平台的路由表里已经查不到真实会话。
+
+    换了平台的任务清掉创建时记下的入口节点，到点按会话在新平台上的入口跑。
+    """
     if not rekey or not Path(path).exists():
         return RekeyCount()
     moved = 0
@@ -136,9 +139,10 @@ def rekey_schedules(path: Path, rekey: ConversationRekey, *, apply: bool) -> Rek
     def change(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         nonlocal moved
         for item in items:
-            new = rekey.key(item.get("conversation_key"))
+            old = str(item.get("conversation_key") or "").strip()
+            new = rekey.key(old)
             if new is not None:
-                item["conversation_key"] = new
+                rekey.rewrite(item, old, new, keys=("conversation_key",), entry_nodes=("entry_node_id",))
                 moved += 1
         return items
 

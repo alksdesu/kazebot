@@ -22,6 +22,7 @@ if str(_ROOT) not in sys.path:
 from engine.builtin.knowledge_inject import build_knowledge_context, save_memory  # noqa: E402
 from engine.builtin.memory_extract import MemoryExtractHandler  # noqa: E402
 from engine.memory_namespace import NAMESPACE_KEY_PREFIX, conversation_namespace  # noqa: E402
+from engine.memory_origin import TASK_ORIGIN_KEY, task_origin  # noqa: E402
 from engine.node import Node, load_node  # noqa: E402
 from toolbox.context import ToolContext  # noqa: E402
 
@@ -127,6 +128,7 @@ def _extractor_ctx(tmp_path: Path, task_context: dict[str, Any]) -> ToolContext:
     object.__setattr__(ctx, "_memory_subjects", [])
     object.__setattr__(ctx, "_route_conversation_key", str(task_context.get("route_conversation_key") or ""))
     object.__setattr__(ctx, "_parent_conversation_key", str(task_context.get("parent_conversation_key") or ""))
+    object.__setattr__(ctx, "_memory_origin", task_origin(task_context))
     return ctx
 
 
@@ -273,3 +275,52 @@ class TestRootConversation:
 
         assert created == []
         assert completed == ["memory_extract:bad"]
+
+
+class TestTheChannelTravelsWithTheIntent:
+    """提取任务跑在拿目录名当会话键的会话里，这段话是在哪个渠道说的只能靠意图带过去。"""
+
+    def test_the_intent_names_the_channel_the_talk_happened_in(self, tmp_path: Path, monkeypatch) -> None:
+        _seed(tmp_path, monkeypatch)
+
+        _handler, intents = _schedule(tmp_path)
+
+        assert intents[0][TASK_ORIGIN_KEY] == "qq_group"
+
+    def test_what_the_extractor_saves_is_stamped_with_that_channel(self, tmp_path: Path, monkeypatch) -> None:
+        _seed(tmp_path, monkeypatch)
+        handler, intents = _schedule(tmp_path)
+        task_context = _fire(handler, tmp_path, intents[0])["task_context"]
+
+        result = asyncio.run(save_memory(
+            {"id": "deploy_rule", "book": "rules", "content": "部署走蓝绿发布", "constant": True},
+            _extractor_ctx(tmp_path, task_context),
+        ))
+
+        assert result["ok"] is True
+        book = tmp_path / "data" / "memory" / conversation_namespace(_ROOT_KEY) / "rules.yaml"
+        assert yaml.safe_load(book.read_text(encoding="utf-8"))["entries"][0]["origin"] == "qq_group"
+
+    def test_a_talk_outside_every_platform_names_no_channel(self, tmp_path: Path, monkeypatch) -> None:
+        _seed(tmp_path, monkeypatch)
+
+        _handler, intents = _schedule(tmp_path, {"conversation_key": "console:operator"})
+
+        assert intents[0][TASK_ORIGIN_KEY] == ""
+
+    def test_an_intent_persisted_before_channels_were_recorded_still_fires(self, tmp_path: Path) -> None:
+        intent = {
+            "intent_id": "memory_extract:legacy",
+            "session_id": "sess-legacy",
+            "session_generation": 1,
+            "transcript": "User: remember this",
+            "task_count": 1,
+            "pending_task_ids": ["t1"],
+            "extractor_node": "system.memory_extractor",
+            "kind": "node",
+            "conversation_key": _ROOT_KEY,
+        }
+
+        task_context = _fire(MemoryExtractHandler(), tmp_path, intent)["task_context"]
+
+        assert task_origin(task_context) == ""

@@ -72,19 +72,21 @@ def _bridge_stdlib_logging() -> None:
 
 
 def _require_qq_instance() -> None:
-    """一个实例只跑一个平台。声明的不是 QQ 就别起：两个平台的进程挂在同一个工作区，会话和记忆会混成一份。"""
+    """实例声明的渠道里没有 QQ 就别起：这个工作区的会话和记忆不该混进一个没人要它接的平台。"""
     from platforms.builtin import QQ_NAPCAT
-    from platforms.registry import PLATFORM_ENV, UnknownPlatform, current_platform
+    from platforms.registry import PLATFORM_ENV, UnknownPlatform, join_platform_names, running_platforms
     from workspace import CONFIG_ERROR_EXIT_CODE
 
     try:
-        platform = current_platform()
+        running = running_platforms()
     except UnknownPlatform as exc:
         logging.getLogger(__name__).error("[qq] %s；改 .env 里的 %s 后再启动", exc, PLATFORM_ENV)
         sys.exit(CONFIG_ERROR_EXIT_CODE)
-    if platform.id != QQ_NAPCAT.id:
+    if QQ_NAPCAT.id not in {platform.id for platform in running}:
         logging.getLogger(__name__).error(
-            "[qq] 这个实例声明跑的是 %s（%s=%s），bot.py 只接 QQ", platform.display_name, PLATFORM_ENV, platform.id,
+            "[qq] 这个实例声明跑的是 %s（%s=%s），里面没有 QQ，bot.py 不起",
+            "、".join(platform.display_name for platform in running),
+            PLATFORM_ENV, join_platform_names(platform.id for platform in running),
         )
         sys.exit(CONFIG_ERROR_EXIT_CODE)
 

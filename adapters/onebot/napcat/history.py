@@ -61,7 +61,7 @@ def _purge_conversation_side_state(conversation_key: str, target: Dict[str, Any]
     """
     state._adapter.recent_images.pop(conversation_key, None)
     state._adapter.recent_files.pop(conversation_key, None)
-    state._adapter.sticky_subjects.pop(conversation_key, None)
+    state._adapter.sticky_subjects.forget(conversation_key)
     bucket = outbound_attachments._sent_attachment_bucket_key(target) or f"conv:{conversation_key}"
     state._adapter.recent_sent_attachments.pop(bucket, None)
     state._adapter.sent_attachment_seq.pop(bucket, None)

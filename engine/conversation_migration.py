@@ -49,7 +49,8 @@ class ConversationRekey:
     """一次迁移里会话键的新旧对照，连同跟着换的机器人账号。
 
     只改会话键落在对照里的记录：渠道名原来就是旧键的前缀才跟着换（web 这类发起渠道不动），
-    平台 id 原来写的是旧键所在的平台、新键又落在另一个平台才跟着换，账号按 bot_scopes 换。
+    平台 id 原来写的是旧键所在的平台、新键又落在另一个平台才跟着换，账号按 bot_scopes 换，
+    入口节点换了平台就清掉。
     """
 
     keys: Mapping[str, str]
@@ -82,10 +83,18 @@ class ConversationRekey:
 
     def platform(self, old_key: str, new_key: str, value: Any) -> Any:
         """跨平台绑定时，写着旧平台 id 或它历史别名的换成新平台 id；同平台迁移、认不出平台的键都原样。"""
-        old_platform, new_platform = _key_platform(old_key), _key_platform(new_key)
-        if old_platform is None or new_platform is None or old_platform.id == new_platform.id:
+        crossing = _platform_crossing(old_key, new_key)
+        if crossing is None:
             return value
+        old_platform, new_platform = crossing
         return new_platform.id if normalize_name(value) in {old_platform.id, *old_platform.aliases} else value
+
+    def entry_node(self, old_key: str, new_key: str, value: Any) -> Any:
+        """跨平台绑定时清掉记着的入口节点；同平台迁移原样。
+
+        入口节点是各平台的适配进程自己定的，这里认不出新平台用哪个：清掉以后由新平台的第一条消息重新记。
+        """
+        return "" if _platform_crossing(old_key, new_key) is not None else value
 
     def bot_scope(self, value: Any) -> Any:
         return self.bot_scopes.get(str(value or "").strip(), value)
@@ -93,9 +102,9 @@ class ConversationRekey:
     def rewrite(
         self, document: dict[str, Any], old_key: str, new_key: str, *,
         keys: Iterable[str] = (), channels: Iterable[str] = (), platforms: Iterable[str] = (),
-        bot_scopes: Iterable[str] = (),
+        bot_scopes: Iterable[str] = (), entry_nodes: Iterable[str] = (),
     ) -> None:
-        """改一条记录里列出的字段：keys 按对照换键，channels、platforms 按渠道和平台规则换，bot_scopes 按对照换号。"""
+        """改一条记录里列出的字段：keys 按对照换键，channels、platforms、entry_nodes 按各自的规则换，bot_scopes 按对照换号。"""
         for name in keys:
             mapped = self.key(document.get(name)) if name in document else None
             if mapped is not None:
@@ -109,11 +118,22 @@ class ConversationRekey:
         for name in bot_scopes:
             if name in document:
                 document[name] = self.bot_scope(document[name])
+        for name in entry_nodes:
+            if name in document:
+                document[name] = self.entry_node(old_key, new_key, document[name])
 
 
 def _key_platform(conversation_key: str) -> PlatformDescriptor | None:
     found = conversation_channel(conversation_key)
     return found[0] if found is not None else None
+
+
+def _platform_crossing(old_key: str, new_key: str) -> tuple[PlatformDescriptor, PlatformDescriptor] | None:
+    """两个键落在不同平台上时给出（旧平台, 新平台）；同一个平台、认不出平台的给 None。"""
+    old_platform, new_platform = _key_platform(old_key), _key_platform(new_key)
+    if old_platform is None or new_platform is None or old_platform.id == new_platform.id:
+        return None
+    return old_platform, new_platform
 
 
 @contextmanager

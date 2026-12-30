@@ -11,7 +11,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from adapters.onebot import attachment_policy as policy  # noqa: E402
+from adapters._shared import attachment_policy as policy  # noqa: E402
 from engine.attachments import _decode_text_file, attachments_to_content_parts  # noqa: E402
 
 

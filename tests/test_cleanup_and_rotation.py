@@ -344,16 +344,16 @@ def _platform(platform_id: str) -> Any:
     )
 
 
-def _wire_platforms(monkeypatch: pytest.MonkeyPatch, hooks: dict[str, Any], current: str = "") -> None:
+def _wire_platforms(monkeypatch: pytest.MonkeyPatch, hooks: dict[str, Any], *running_ids: str) -> None:
     """把注册表换成给定的几个假平台；值是异常就当钩子查找时抛出来。
 
-    current 是本实例在跑的那个，默认第一个；一个都不给就是「有平台但没有维护钩子」。
+    running_ids 是本实例在跑的那几个，默认只跑第一个；一个平台都不给就是「有平台但没有维护钩子」。
     """
     from platforms.registry import MissingPlatformHook
 
     hooks = hooks or {"nohook": MissingPlatformHook("no hook")}
     platforms = {platform_id: _platform(platform_id) for platform_id in hooks}
-    running = platforms[current or next(iter(platforms))]
+    running = tuple(platforms[platform_id] for platform_id in running_ids or (next(iter(platforms)),))
 
     def lookup(platform: Any, name: str) -> Any:
         found = hooks[platform.id]
@@ -361,7 +361,7 @@ def _wire_platforms(monkeypatch: pytest.MonkeyPatch, hooks: dict[str, Any], curr
             raise found
         return found
 
-    monkeypatch.setattr(cleanup, "current_platform", lambda: running)
+    monkeypatch.setattr(cleanup, "running_platforms", lambda: running)
     monkeypatch.setattr(cleanup, "platform_hook", lookup)
 
 
@@ -383,7 +383,7 @@ def _task(name: str, calls: list[str], *, boom: BaseException | None = None, sco
 
 
 class TestPlatformMaintenance:
-    """平台自己的缓存清理：核心只调本实例那个平台的钩子，别的平台的客户端不在这台实例底下。"""
+    """平台自己的缓存清理：核心只调本实例在跑的渠道的钩子，别的平台的客户端不在这台实例底下。"""
 
     @pytest.fixture(autouse=True)
     def _isolate(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -396,7 +396,7 @@ class TestPlatformMaintenance:
         _wire_platforms(monkeypatch, {
             "qq": _hook(_task("qq_cache", calls)),
             "elsewhere": _hook(_task("other_cache", calls)),
-        }, current="elsewhere")
+        }, "elsewhere")
 
         with caplog.at_level(logging.ERROR):
             cleanup.run_platform_maintenance()
@@ -404,10 +404,37 @@ class TestPlatformMaintenance:
         assert calls == ["other_cache"]
         assert caplog.records == []
 
+    def test_every_channel_this_instance_runs_is_cleaned(self, monkeypatch, caplog) -> None:
+        calls: list[str] = []
+        _wire_platforms(monkeypatch, {
+            "qq": _hook(_task("qq_cache", calls)),
+            "elsewhere": _hook(_task("other_cache", calls)),
+            "idle": _hook(_task("idle_cache", calls)),
+        }, "elsewhere", "qq")
+
+        with caplog.at_level(logging.ERROR):
+            cleanup.run_platform_maintenance()
+
+        assert calls == ["other_cache", "qq_cache"]
+        assert caplog.records == []
+
+    def test_one_channel_without_a_usable_hook_does_not_stop_the_next(self, monkeypatch, caplog) -> None:
+        calls: list[str] = []
+        _wire_platforms(monkeypatch, {
+            "broken": RuntimeError("hook import failed"),
+            "qq": _hook(_task("qq_cache", calls)),
+        }, "broken", "qq")
+
+        with caplog.at_level(logging.ERROR):
+            cleanup.run_platform_maintenance()
+
+        assert calls == ["qq_cache"]
+        assert "[broken] maintenance hook unavailable" in caplog.text
+
     def test_the_declared_platform_decides_which_hook_runs(
         self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """走真注册表挑平台：环境变量说跑哪个，就只跑那个的维护钩子，没写就是 QQ。"""
+        """走真注册表挑平台：环境变量说跑哪几个，就只跑它们的维护钩子，没写就是 QQ。"""
         from platforms.registry import PLATFORM_ENV, register_platform, unregister_platform
 
         calls: list[str] = []
@@ -422,10 +449,12 @@ class TestPlatformMaintenance:
             cleanup.run_platform_maintenance()
             monkeypatch.delenv(PLATFORM_ENV)
             cleanup.run_platform_maintenance()
+            monkeypatch.setenv(PLATFORM_ENV, "qq,elsewhere")
+            cleanup.run_platform_maintenance()
         finally:
             unregister_platform(elsewhere.id)
 
-        assert calls == ["elsewhere_cache", "qq_cache"]
+        assert calls == ["elsewhere_cache", "qq_cache", "qq_cache", "elsewhere_cache"]
 
     def test_a_platform_without_the_hook_is_skipped_quietly(self, monkeypatch, caplog) -> None:
         from platforms.registry import MissingPlatformHook

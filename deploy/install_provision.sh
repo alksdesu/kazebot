@@ -44,6 +44,7 @@ install -m 0644 -o root -g root "$REPO/deploy/napcat-image/image.env" "$LIB/imag
 install -m 0644 -o root -g root \
   "$REPO/deploy/systemd/kazebot@.service" \
   "$REPO/deploy/systemd/kazebot-qq@.service" \
+  "$REPO/deploy/systemd/kazebot-feishu@.service" \
   "$REPO/deploy/systemd/kazebot-cleanup@.service" \
   "$REPO/deploy/systemd/kazebot-cleanup@.timer" \
   "$REPO/deploy/systemd/napcat-account@.path" \
@@ -62,6 +63,8 @@ install -m 0644 -o root -g root \
   "$REPO/deploy/systemd/kazebot-host-cleanup.service" \
   "$REPO/deploy/systemd/kazebot-host-cleanup.timer" \
   /etc/systemd/system/
+# 主实例的飞书适配单元只落盘不启用：接不接飞书由 add_channel.sh 定。
+install -m 0644 -o root -g root "$REPO/deploy/systemd/kazebot-feishu.service" /etc/systemd/system/
 install -d -m 0755 /etc/polkit-1/rules.d
 install -m 0644 -o root -g root \
   "$REPO/deploy/polkit/49-kazebot-provision.rules" /etc/polkit-1/rules.d/
@@ -94,23 +97,26 @@ Environment=CLONOTH_INSTANCES_FILE=$DATA_ROOT/instances.yaml
 Environment=CLONOTH_MAINTENANCE_SCOPE=workspace
 EOF
 
-# bot 进程也要能开表情包库。工作区里那个 data/stickers 只是软链，
-# 而 systemd 按真实路径判权限，不放开共享目录它就打不开库文件。
-install -d -m 0755 /etc/systemd/system/kazebot-qq.service.d
-cat >/etc/systemd/system/kazebot-qq.service.d/10-stickers.conf <<EOF
+# 主实例的各个适配进程都要这三份：不带 @ 的单元拿不到模板里按实例写好的那几行。
+for adapter in kazebot-qq kazebot-feishu; do
+  install -d -m 0755 "/etc/systemd/system/$adapter.service.d"
+  # 适配进程也要能开表情包库。工作区里那个 data/stickers 只是软链，
+  # 而 systemd 按真实路径判权限，不放开共享目录它就打不开库文件。
+  cat >"/etc/systemd/system/$adapter.service.d/10-stickers.conf" <<EOF
 [Service]
 ReadWritePaths=$DATA_ROOT/stickers
 EOF
-# 主实例加入共享配置组后 config/ 是指到 $DATA_ROOT/shared 下的链接，bot 同步收藏表情时要往里写。
-cat >/etc/systemd/system/kazebot-qq.service.d/20-shared-config.conf <<EOF
+  # 主实例加入共享配置组后 config/ 是指到 $DATA_ROOT/shared 下的链接，同步收藏表情时要往里写。
+  cat >"/etc/systemd/system/$adapter.service.d/20-shared-config.conf" <<EOF
 [Service]
 ReadWritePaths=-$DATA_ROOT/shared
 EOF
-# bot 和 supervisor 要按同一个数据根认受信链接：少了它，共享表情包库和共享组的配置在 bot 眼里就在工作区外面。
-cat >/etc/systemd/system/kazebot-qq.service.d/10-instances.conf <<EOF
+  # 适配进程和 supervisor 要按同一个数据根认受信链接：少了它，共享表情包库和共享组的配置在它眼里就在工作区外面。
+  cat >"/etc/systemd/system/$adapter.service.d/10-instances.conf" <<EOF
 [Service]
 Environment=CLONOTH_INSTANCES_FILE=$DATA_ROOT/instances.yaml
 EOF
+done
 
 systemctl daemon-reload
 
@@ -147,8 +153,7 @@ rows = save_instance(
     instance_id=instance_id,
     label=f"主实例 {instance_id}",
     idx=0,
-    platform=QQ_NAPCAT.id,
-    account=normalize_account(QQ_NAPCAT, sys.argv[3]),
+    accounts={QQ_NAPCAT.id: normalize_account(QQ_NAPCAT, sys.argv[3])},
 )
 print(f"    清单共 {len(rows)} 个实例")
 PY

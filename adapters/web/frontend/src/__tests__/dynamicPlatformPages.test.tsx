@@ -21,7 +21,6 @@ import { useSchemaStore } from '../console/schemaStore';
 import {
   adoptPlatforms,
   allPlatforms,
-  currentPlatformId,
   platformRegistryState,
   QQ_NAPCAT,
   resetPlatforms,
@@ -40,8 +39,10 @@ const OTHERCHAT: PlatformDescriptor = {
   id: 'otherchat',
   displayName: 'OtherChat',
   shortName: 'Other',
+  idShape: 'string',
   channels: [{ name: 'other_group', kind: 'group', hashed: true }],
   hasConfig: true,
+  hooks: [],
   entrypoints: ['otherchat_bot.py'],
   connectionPeer: 'OtherChat 网关',
   connectionHint: '检查网关地址与接入密钥',
@@ -52,8 +53,10 @@ const WECHAT: PlatformDescriptor = {
   id: 'wechat',
   displayName: '微信',
   shortName: '微信',
+  idShape: 'string',
   channels: [{ name: 'wechat_group', kind: 'group', hashed: true }],
   hasConfig: true,
+  hooks: [],
   entrypoints: ['wechat_bot.py'],
   connectionPeer: '微信网关',
   connectionHint: '检查登录状态与出网代理',
@@ -64,8 +67,10 @@ const NOTIFY: PlatformDescriptor = {
   id: 'notify',
   displayName: 'Notify',
   shortName: 'Notify',
+  idShape: 'string',
   channels: [{ name: 'notify_push', kind: 'other', hashed: false }],
   hasConfig: false,
+  hooks: [],
   entrypoints: [],
   connectionPeer: '',
   connectionHint: '',
@@ -115,7 +120,7 @@ const pathsOf = (seen: readonly string[], leaf: string) => seen.filter((url) => 
 
 /** 没说本实例跑哪个平台的清单：平台组照旧把整张清单都列出来。 */
 const registry = (platforms: PlatformDescriptor[], settled: boolean): PlatformRegistryState =>
-  ({ platforms, current: null, running: platforms, settled, error: '' });
+  ({ platforms, runningIds: null, running: platforms, settled, error: '' });
 
 beforeEach(() => {
   localStorage.clear();
@@ -195,23 +200,23 @@ describe('从后端拉清单', () => {
 
   it('后端说本实例跑哪个，平台组就只剩那一个', async () => {
     useSettingsStore.setState({ adminToken: 'admin-token' });
-    vi.stubGlobal('fetch', vi.fn(async () => json({ platforms: [OTHER_ROW], current: 'otherchat' })));
+    vi.stubGlobal('fetch', vi.fn(async () => json({ platforms: [OTHER_ROW], running: ['otherchat'] })));
 
     render(<Probe />);
 
     await waitFor(() => expect(platformRegistryState().settled).toBe(true));
-    expect(currentPlatformId()).toBe('otherchat');
+    expect(platformRegistryState().runningIds).toEqual(['otherchat']);
     expect(platformRegistryState().running.map((platform) => platform.id)).toEqual(['otherchat']);
   });
 
-  it('旧版后端不说跑哪个，整张清单照旧全列', async () => {
+  it('后端没说跑哪几个，整张清单照旧全列', async () => {
     useSettingsStore.setState({ adminToken: 'admin-token' });
     vi.stubGlobal('fetch', vi.fn(async () => json({ platforms: [OTHER_ROW] })));
 
     render(<Probe />);
 
     await waitFor(() => expect(platformRegistryState().settled).toBe(true));
-    expect(currentPlatformId()).toBeNull();
+    expect(platformRegistryState().runningIds).toBeNull();
     expect(platformRegistryState().running).toEqual(allPlatforms());
   });
 
@@ -241,18 +246,18 @@ describe('从后端拉清单', () => {
 
   it('读回来对不上形状也记下原因，不当成后端没有别的平台', async () => {
     useSettingsStore.setState({ adminToken: 'admin-token' });
-    vi.stubGlobal('fetch', vi.fn(async () => json({ current: 'otherchat' })));
+    vi.stubGlobal('fetch', vi.fn(async () => json({ running: ['otherchat'] })));
 
     render(<Probe />);
 
     await waitFor(() => expect(platformRegistryState().error).toBe('平台清单格式不对：缺 platforms'));
     expect(allPlatforms()).toEqual([QQ_NAPCAT]);
-    expect(currentPlatformId()).toBeNull();
+    expect(platformRegistryState().runningIds).toBeNull();
   });
 
   it('拉到了就没有原因可说', async () => {
     useSettingsStore.setState({ adminToken: 'admin-token' });
-    vi.stubGlobal('fetch', vi.fn(async () => json({ platforms: [OTHER_ROW], current: 'otherchat' })));
+    vi.stubGlobal('fetch', vi.fn(async () => json({ platforms: [OTHER_ROW], running: ['otherchat'] })));
 
     render(<Probe />);
 
@@ -319,7 +324,7 @@ describe('页签解析', () => {
   });
 
   it('本实例不跑的平台页解析不出来 —— 它的页根本不在页签表里', () => {
-    const state = { platforms: [QQ_NAPCAT, OTHERCHAT], current: 'qq', running: [QQ_NAPCAT], settled: true, error: '' };
+    const state = { platforms: [QQ_NAPCAT, OTHERCHAT], runningIds: ['qq'], running: [QQ_NAPCAT], settled: true, error: '' };
     expect(resolveSettingsTab('platform-otherchat', state))
       .toMatchObject({ pending: false, tab: { id: 'general' } });
     expect(resolveSettingsTab('platform-qq', state)).toMatchObject({ pending: false, tab: { id: 'platform-qq' } });
@@ -343,7 +348,7 @@ describe('侧栏的「平台」组', () => {
     seedConsoleSchemas();
     render(<SettingsSidebar />);
 
-    act(() => { adoptPlatforms([QQ_NAPCAT, OTHERCHAT], 'otherchat'); });
+    act(() => { adoptPlatforms([QQ_NAPCAT, OTHERCHAT], ['otherchat']); });
 
     expect(screen.getByRole('button', { name: 'OtherChat' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'QQ · NapCat' })).toBeNull();
@@ -351,11 +356,21 @@ describe('侧栏的「平台」组', () => {
       .toEqual(['platform-otherchat']);
   });
 
+  it('同时跑几个渠道时各占一页，按声明的先后排', () => {
+    seedConsoleSchemas();
+    render(<SettingsSidebar />);
+
+    act(() => { adoptPlatforms([QQ_NAPCAT, OTHERCHAT], ['otherchat', 'qq']); });
+
+    expect(currentSettingsTabs().filter((tab) => tab.group === 'platform').map((tab) => tab.id))
+      .toEqual(['platform-otherchat', 'platform-qq']);
+  });
+
   it('后端说的平台不在它自己给的清单里时，宁可多列也不留空组', () => {
     seedConsoleSchemas();
     render(<SettingsSidebar />);
 
-    act(() => { adoptPlatforms([QQ_NAPCAT, OTHERCHAT], 'nowhere'); });
+    act(() => { adoptPlatforms([QQ_NAPCAT, OTHERCHAT], ['nowhere']); });
 
     expect(screen.getByRole('button', { name: 'OtherChat' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'QQ · NapCat' })).toBeInTheDocument();
@@ -473,7 +488,7 @@ describe('平台清单没读到', () => {
 
   it('清单读成过，这一次没读到也不说退回了内置', () => {
     platformConsoleStore('qq').setState({ live: null, loading: false, draft: {} });
-    adoptPlatforms([QQ_NAPCAT], 'qq');
+    adoptPlatforms([QQ_NAPCAT], ['qq']);
     settlePlatforms('500 注册表挂了');
     const Page = platformPageComponent('qq');
 

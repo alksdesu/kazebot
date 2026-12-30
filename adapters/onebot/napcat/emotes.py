@@ -15,7 +15,7 @@ from ..config import CLONOTH_WORKSPACE, CUSTOM_FACE_METADATA_PATH, CUSTOM_FACE_N
 from ..live_config import live
 from adapters._shared.outbound import ResolvedSticker, planned_stickers, sticker_segment
 from adapters._shared.send_guard import OutboundSendContext
-from adapters._shared.sticker_delivery import StickerDelivery
+from adapters._shared.sticker_delivery import StickerDelivery, settle_forever
 from ..emoji_handler import (
     extract_named_custom_face_metadata,
     extract_named_custom_face_names,
@@ -169,9 +169,7 @@ async def _reconcile_sticker_receipts(delivery_id: str = "") -> bool:
 
 
 async def _sticker_receipts_forever() -> None:
-    while True:
-        await _reconcile_sticker_receipts()
-        await asyncio.sleep(10)
+    await settle_forever(lambda: _reconcile_sticker_receipts())
 
 
 async def _resolve_sticker(name: str) -> ResolvedSticker | None:

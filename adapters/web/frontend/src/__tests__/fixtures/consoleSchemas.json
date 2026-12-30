@@ -3399,6 +3399,1671 @@
           "default": true
         }
       }
+    },
+    "feishu": {
+      "version": 1,
+      "sections": [
+        {
+          "id": "channels",
+          "label": "信道",
+          "icon": "inbox",
+          "note": "机器人在哪些群、对哪些人说话。两份名单默认都是空的，也就是不设限。",
+          "paths": [
+            "channels"
+          ],
+          "nodes": [
+            {
+              "kind": "block",
+              "title": "群",
+              "hint": "名单里有群时，别的群的消息一律不处理",
+              "children": [
+                {
+                  "kind": "panel",
+                  "children": [
+                    {
+                      "kind": "field",
+                      "key": "allowed_chats",
+                      "spacing": "panel"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "kind": "block",
+              "title": "私聊",
+              "hint": "名单里有人时，只有他们和管理员能私聊",
+              "children": [
+                {
+                  "kind": "panel",
+                  "children": [
+                    {
+                      "kind": "field",
+                      "key": "allowed_private_users",
+                      "spacing": "panel"
+                    }
+                  ]
+                },
+                {
+                  "kind": "grid",
+                  "children": [
+                    {
+                      "kind": "field",
+                      "key": "private_denied_reply"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "kind": "note",
+              "text": "谁找得到机器人先由开放平台上应用的可用范围决定，这两份名单只在那之上再收窄，留空就是不收窄。群的 chat_id 和自己的 open_id 不用去后台找：对机器人发 `/我是谁`，私聊里回你的 open_id，群里回这个群的 chat_id。"
+            }
+          ]
+        },
+        {
+          "id": "trigger",
+          "label": "触发时机",
+          "icon": "timer",
+          "note": "决定 bot 在群里什么时候说话。多个条件之间是「或」——命中任意一条就会回应，再由冷却决定是否真的开口。私聊不看这些，来了就回。",
+          "paths": [
+            "trigger"
+          ],
+          "nodes": [
+            {
+              "kind": "block",
+              "title": "触发条件",
+              "hint": "命中任意一条即回应",
+              "children": [
+                {
+                  "kind": "grid",
+                  "children": [
+                    {
+                      "kind": "field",
+                      "key": "signal_all"
+                    },
+                    {
+                      "kind": "field",
+                      "key": "signal_at"
+                    },
+                    {
+                      "kind": "field",
+                      "key": "signal_reply"
+                    },
+                    {
+                      "kind": "field",
+                      "key": "signal_name",
+                      "children": [
+                        {
+                          "kind": "field",
+                          "key": "name_words"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "name_anywhere",
+                          "sub": true
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "field",
+                      "key": "signal_prefix"
+                    },
+                    {
+                      "kind": "field",
+                      "key": "signal_keyword",
+                      "children": [
+                        {
+                          "kind": "field",
+                          "key": "keyword_words"
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "field",
+                      "key": "signal_random",
+                      "children": [
+                        {
+                          "kind": "field",
+                          "key": "random_probability"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "kind": "loose",
+                  "children": [
+                    {
+                      "kind": "field",
+                      "key": "trigger_prefixes",
+                      "spacing": "loose"
+                    },
+                    {
+                      "kind": "note",
+                      "text": "前缀同时用于剥离正文，但 `/` 与 `／` 例外 —— `/draw` 这类命令要求字面斜杠，剥掉会失配。"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "kind": "block",
+              "title": "接话意愿判断",
+              "hint": "前面全不命中时才问模型",
+              "children": [
+                {
+                  "kind": "grid",
+                  "children": [
+                    {
+                      "kind": "field",
+                      "key": "llm_intent_enabled",
+                      "children": [
+                        {
+                          "kind": "field",
+                          "key": "llm_intent_node_id"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "llm_intent_context_messages"
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "fixed",
+                      "label": "并发上限",
+                      "children": [
+                        {
+                          "kind": "desc",
+                          "text": "判定会占住 engine worker，占满了真实对话就得排队。"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "llm_intent_max_inflight"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "llm_intent_timeout_sec"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "kind": "block",
+              "title": "在场与插话",
+              "hint": "只对开了「让模型判断」或社区回复策略的群起作用",
+              "children": [
+                {
+                  "kind": "grid",
+                  "children": [
+                    {
+                      "kind": "field",
+                      "key": "presence_enabled",
+                      "children": [
+                        {
+                          "kind": "field",
+                          "key": "presence_window_sec"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "absent_judge_probability"
+                        },
+                        {
+                          "kind": "desc",
+                          "text": "被直接叫到或 bot 刚在群里说过话算进场。离场时随机插话也并进这道概率门，掷中了同样先问模型。"
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "fixed",
+                      "label": "安静等待",
+                      "children": [
+                        {
+                          "kind": "desc",
+                          "text": "在场时不逐条判断：每来一条重新计时，安静下来或等满上限，才把最后一条交给模型。"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "quiet_wait_sec"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "quiet_max_wait_sec"
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "fixed",
+                      "label": "主动回复密度",
+                      "children": [
+                        {
+                          "kind": "desc",
+                          "text": "没人叫 bot 时最多回几次，被叫到不受限。开了在场的群用这一项，不再用社区的每分钟回应上限。"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "proactive_max_replies"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "proactive_window_sec"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "kind": "block",
+              "title": "冷却",
+              "hint": "命中之后仍可能不说话",
+              "children": [
+                {
+                  "kind": "grid",
+                  "children": [
+                    {
+                      "kind": "fixed",
+                      "label": "发言间隔",
+                      "children": [
+                        {
+                          "kind": "desc",
+                          "text": "刚说过话的群里先歇一会儿。0 表示不限制。"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "cooldown_group_sec"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "cooldown_user_sec"
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "field",
+                      "key": "cooldown_exempt_at"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "kind": "block",
+              "title": "试听",
+              "hint": "判定由 bot 那份代码算，不是界面自己猜的",
+              "children": [
+                {
+                  "kind": "custom",
+                  "name": "audition"
+                }
+              ]
+            },
+            {
+              "kind": "note",
+              "text": "真实判定由 bot 进程执行。改动要点「应用」写入配置文件之后才生效，顶部状态条会显示 bot 是否已经读到这一份。试听用的是编辑中的配置，所以它显示的是「应用之后会怎样」。"
+            }
+          ]
+        },
+        {
+          "id": "permissions",
+          "label": "权限",
+          "icon": "verified_user",
+          "note": "谁能批准机器人的敏感操作、对它下管理命令。管理员权限跨所有群和私聊生效，也不受私聊名单限制。",
+          "paths": [
+            "permissions",
+            "approval"
+          ],
+          "nodes": [
+            {
+              "kind": "block",
+              "title": "管理员",
+              "hint": "名单里的人在所有会话里都算管理员",
+              "children": [
+                {
+                  "kind": "panel",
+                  "children": [
+                    {
+                      "kind": "field",
+                      "key": "admin_users",
+                      "spacing": "panel"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "kind": "block",
+              "title": "这些人能做什么",
+              "hint": "每项各自决定放到哪一档",
+              "children": [
+                {
+                  "kind": "custom",
+                  "name": "capabilities"
+                }
+              ]
+            },
+            {
+              "kind": "block",
+              "title": "审批",
+              "hint": "审批卡片怎么认回来",
+              "children": [
+                {
+                  "kind": "grid",
+                  "children": [
+                    {
+                      "kind": "field",
+                      "key": "approval_reply_unique_fallback",
+                      "children": [
+                        {
+                          "kind": "desc",
+                          "text": "默认关：这条兜底分不清引用的是它、还是另一张已经处理过的卡片，是误批的直接成因。开了也仍然要求只剩一条待审批、且那张卡片确实发给了本人。"
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "field",
+                      "key": "approval_bare_verb_unique",
+                      "children": [
+                        {
+                          "kind": "desc",
+                          "text": "默认开：收到卡片后直接回「同意」就能批。只在你名下恰好剩一条待审批、且那张卡片确实发给你时成立；有多条会让你指定，一条都没有时就当普通聊天。"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "kind": "note",
+              "text": "需要人工放行的操作会以卡片私发给名单里的每个人，点「同意」或「拒绝」就行；别人点了不算。open_id 是按应用发的：换了一个应用，同一个人就是另一串，名单要重填。在别的渠道上认成同一个人，不会把那边的管理员身份带过来。群主和群管的身份只在他自己那个群里成立，私聊里就是普通用户；标了「只在本群」的那项给出去之后，他动得了的也只有自己那个群。"
+            }
+          ]
+        },
+        {
+          "id": "input",
+          "label": "输入处理",
+          "icon": "attach_file",
+          "note": "发来的图片、文件、语音和视频哪些收、收多少。",
+          "paths": [
+            "input"
+          ],
+          "nodes": [
+            {
+              "kind": "block",
+              "title": "能接收什么",
+              "hint": "发来的东西里，哪些交给模型看",
+              "children": [
+                {
+                  "kind": "grid",
+                  "children": [
+                    {
+                      "kind": "field",
+                      "key": "enable_image_input",
+                      "children": [
+                        {
+                          "kind": "field",
+                          "key": "max_images_per_turn"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "image_max_bytes"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "image_wait_after_text_sec"
+                        },
+                        {
+                          "kind": "desc",
+                          "text": "有的平台会把「文字＋图」拆成两条发过来，收到纯文本后等这么久看有没有图跟上。"
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "field",
+                      "key": "enable_file_input",
+                      "children": [
+                        {
+                          "kind": "field",
+                          "key": "max_files_per_turn"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "file_max_bytes"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "file_extra_allowed_extensions"
+                        },
+                        {
+                          "kind": "desc",
+                          "text": "可执行文件与脚本类型不受这里影响，填了也不会收。"
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "field",
+                      "key": "enable_audio_input",
+                      "children": [
+                        {
+                          "kind": "field",
+                          "key": "max_audio_per_turn"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "audio_max_bytes"
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "field",
+                      "key": "enable_video_input",
+                      "children": [
+                        {
+                          "kind": "field",
+                          "key": "max_videos_per_turn"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "video_max_bytes"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "kind": "note",
+              "text": "看图走的是「渠道」页系统槽位里的读图渠道，没配模型时图片收得到也看不了。语音和视频原样交给对话用的模型，它的渠道是 Gemini 格式才听得到、看得到，别的格式只留一句说明；本体随请求一起发，单个最多 14 MB。表情包只留一句占位，合并转发会展开成文字：表情包的图、转发里的图片和文件，飞书的接口不给。"
+            }
+          ]
+        },
+        {
+          "id": "output",
+          "label": "输出格式",
+          "icon": "format_align_left",
+          "note": "消息发出去之前的处理：分条、长度上限、边写边显示、长任务卡片、图表和多图、表态。",
+          "paths": [
+            "output",
+            "extensions.reactions",
+            "extensions.working_mark"
+          ],
+          "nodes": [
+            {
+              "kind": "block",
+              "title": "回复格式",
+              "hint": "消息发出去之前的处理",
+              "children": [
+                {
+                  "kind": "grid",
+                  "children": [
+                    {
+                      "kind": "field",
+                      "key": "reply_to_trigger",
+                      "children": [
+                        {
+                          "kind": "field",
+                          "key": "reply_to_trigger_sources"
+                        },
+                        {
+                          "kind": "desc",
+                          "text": "只有这些来源触发的回复才引用并 @ 对方。默认是被 @、被回复、带前缀、点名；主动插话不引用。"
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "fixed",
+                      "label": "长度上限",
+                      "children": [
+                        {
+                          "kind": "desc",
+                          "text": "回复按富文本里的 Markdown 发。超长的会被截断；分条超过上限时多出来的并进最后一条，0 表示不限。"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "message_limit"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "max_reply_parts"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "history_text_limit"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "kind": "block",
+              "title": "边写边显示",
+              "hint": "不等模型写完，回答一边写一边出现",
+              "children": [
+                {
+                  "kind": "grid",
+                  "children": [
+                    {
+                      "kind": "field",
+                      "key": "enable_reply_streaming"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "kind": "note",
+              "text": "开着时直接找它的那一轮，回答显示在卡片里，分成几条的在卡片里是几段，表情包和附件照旧另发；它自己插话的不走卡片。写到一半这一轮被打断、取消或超时，卡片会撤回；应用没开 `im:message:recall` 就撤不掉，留着并标上「没写完」。要对话用的渠道开着流式输出才有逐字的效果。"
+            },
+            {
+              "kind": "block",
+              "title": "长任务卡片",
+              "hint": "多步的活做到哪了，一张卡片跟着显示",
+              "children": [
+                {
+                  "kind": "grid",
+                  "children": [
+                    {
+                      "kind": "field",
+                      "key": "enable_task_card"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "kind": "note",
+              "text": "直接找它的那一轮才有，模型没列步骤的不发卡片。卡片上有「停止」，只有发起这一轮的人和管理员点了算数。过程里只列工具的名字、耗时和成败；搜索词、网址、股票代码会显示，命令和文件路径不显示。被取消或等超时的那张不撤回，换成已停止的样子留着。「边写边显示」关着时答案等写完再一次放上去。"
+            },
+            {
+              "kind": "block",
+              "title": "图表和多图",
+              "hint": "数据画成图，几张图拼成一组",
+              "children": [
+                {
+                  "kind": "grid",
+                  "children": [
+                    {
+                      "kind": "field",
+                      "key": "enable_reply_charts"
+                    },
+                    {
+                      "kind": "field",
+                      "key": "enable_image_grid"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "kind": "note",
+              "text": "图表和拼图都只能画在卡片里，所以带图表的那条回复、拼成一组的图片是卡片，不是普通消息。一张卡片最多五张图表，数据写得不对的照旧显示成代码；图片最多九张一组，文件照旧一个一条。表格和分割线不用开关，普通消息里就能显示。"
+            },
+            {
+              "kind": "block",
+              "title": "表态",
+              "hint": "不说话，只在对方的消息上贴个表情",
+              "children": [
+                {
+                  "kind": "grid",
+                  "children": [
+                    {
+                      "kind": "field",
+                      "key": "enable_reactions"
+                    },
+                    {
+                      "kind": "field",
+                      "key": "enable_working_mark"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "interaction",
+          "label": "群互动",
+          "icon": "chat",
+          "note": "跟复读、抢答这些说话之外的动作。",
+          "paths": [
+            "extensions.preempt",
+            "extensions.echo"
+          ],
+          "nodes": [
+            {
+              "kind": "block",
+              "title": "群内互动",
+              "hint": "除了说话之外还能做什么",
+              "children": [
+                {
+                  "kind": "grid",
+                  "children": [
+                    {
+                      "kind": "field",
+                      "key": "enable_preempt"
+                    },
+                    {
+                      "kind": "field",
+                      "key": "enable_echo",
+                      "children": [
+                        {
+                          "kind": "field",
+                          "key": "echo_threshold"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "echo_max_length"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "echo_window_sec"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "echo_cooldown_sec"
+                        },
+                        {
+                          "kind": "desc",
+                          "text": "必须是不同的人发的，同一个人连刷不算。命令、@、回复和长文本一律不跟；表情包按图片本身比对，三个人发三张不同的图不会被当成复读。"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "kind": "note",
+              "text": "抢答在私聊和群里都算，群里只接同一个人接着说的，别人的消息另起一轮。跟复读只在群里有，而且只跟纯文字：别人发的图片和表情包，飞书不让机器人原样发回去。"
+            }
+          ]
+        },
+        {
+          "id": "sticker",
+          "label": "表情包",
+          "icon": "mood",
+          "note": "什么时候把图库里的表情包摊给模型挑。图库本身在「机器人 › 表情包图库」里管。",
+          "paths": [
+            "extensions.sticker.send_probability",
+            "extensions.sticker.prompt_limit",
+            "extensions.sticker.repeat_window_sec"
+          ],
+          "nodes": [
+            {
+              "kind": "block",
+              "title": "发送",
+              "hint": "什么时候把表情包摊给模型挑",
+              "children": [
+                {
+                  "kind": "grid",
+                  "children": [
+                    {
+                      "kind": "fixed",
+                      "label": "发图",
+                      "children": [
+                        {
+                          "kind": "desc",
+                          "text": "清单按概率整份摊给模型，发不发、发哪张由它自己定。库比上限大就先给发得最少的。"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "sticker_send_probability"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "sticker_prompt_limit"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "sticker_repeat_window_sec"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "kind": "note",
+              "text": "只有在库且打过标的图才会进候选 —— 没打标的图对模型来说是不可描述的，给了也挑不出来。打标走「机器人 › 表情包图库」里显示的那条看图渠道，刚收进来的图要等一会儿才可用。"
+            }
+          ]
+        },
+        {
+          "id": "link",
+          "label": "链路",
+          "icon": "lan",
+          "note": "消息排不排队、每个群缓存多少条最近消息给模型当上下文。改完两秒内对齐，不用重启。",
+          "paths": [
+            "queue",
+            "history"
+          ],
+          "nodes": [
+            {
+              "kind": "block",
+              "title": "消息队列",
+              "hint": "开着的时候群消息排队处理，不再并发",
+              "children": [
+                {
+                  "kind": "grid",
+                  "children": [
+                    {
+                      "kind": "field",
+                      "key": "enable_queue",
+                      "children": [
+                        {
+                          "kind": "field",
+                          "key": "queue_workers"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "queue_interval"
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "field",
+                      "key": "queue_wait_for_reply",
+                      "children": [
+                        {
+                          "kind": "field",
+                          "key": "queue_reply_timeout"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "kind": "custom",
+                  "name": "queueFacts"
+                }
+              ]
+            },
+            {
+              "kind": "block",
+              "title": "群历史",
+              "hint": "给模型看的上下文，不是平台上的聊天记录",
+              "children": [
+                {
+                  "kind": "grid",
+                  "children": [
+                    {
+                      "kind": "fixed",
+                      "label": "缓存条数",
+                      "children": [
+                        {
+                          "kind": "desc",
+                          "text": "每个群留多少条最近消息。0 表示不缓存。"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "group_history_max"
+                        }
+                      ]
+                    },
+                    {
+                      "kind": "fixed",
+                      "label": "未送达余量",
+                      "children": [
+                        {
+                          "kind": "desc",
+                          "text": "还没送到 Engine 的行可以多占几倍位置，硬上限 = 缓存条数 × 本值。1.0 表示不给余量，满了就丢。"
+                        },
+                        {
+                          "kind": "field",
+                          "key": "group_history_undelivered_ratio"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "fields": {
+        "allowed_chats": {
+          "kind": "words",
+          "label": "只在这些群说话",
+          "empty": "名单为空，机器人被拉进哪个群就在哪个群说话",
+          "placeholder": "输入群的 chat_id（oc_ 开头），回车添加",
+          "path": "channels.allowed_chats",
+          "layers": [
+            "platform"
+          ],
+          "default": []
+        },
+        "allowed_private_users": {
+          "kind": "words",
+          "label": "只让这些人私聊",
+          "empty": "名单为空，应用可用范围里的人都能私聊",
+          "placeholder": "输入 open_id（ou_ 开头），回车添加",
+          "path": "channels.allowed_private_users",
+          "layers": [
+            "platform"
+          ],
+          "default": []
+        },
+        "private_denied_reply": {
+          "kind": "text",
+          "label": "拒绝时回复",
+          "path": "channels.private_denied_reply",
+          "layers": [
+            "platform"
+          ],
+          "default": ""
+        },
+        "signal_all": {
+          "kind": "tristate",
+          "label": "全量回应",
+          "desc": "群里任何人说任何话都回。开着的时候下面几条都不再影响判定。",
+          "follows": "group_trigger",
+          "follows_when": [
+            "all",
+            "always"
+          ],
+          "path": "trigger.signals.all",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": null
+        },
+        "signal_at": {
+          "kind": "tristate",
+          "label": "被 @",
+          "desc": "消息里任何位置 @ 到 bot，不限句首。",
+          "unset": true,
+          "path": "trigger.signals.at",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": null
+        },
+        "signal_reply": {
+          "kind": "tristate",
+          "label": "被回复",
+          "desc": "有人引用 bot 说过的话。",
+          "unset": true,
+          "path": "trigger.signals.reply",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": null
+        },
+        "signal_name": {
+          "kind": "bool",
+          "label": "出现名字",
+          "desc": "消息里提到 bot 的名字。原文会完整交给模型，不会被剥掉。",
+          "path": "trigger.signals.name",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": false
+        },
+        "name_words": {
+          "kind": "words",
+          "label": "认这些名字",
+          "empty": "还没有名字，这一条不会命中",
+          "placeholder": "输入一个名字，回车添加",
+          "path": "trigger.name.words",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": ""
+        },
+        "name_anywhere": {
+          "kind": "bool",
+          "label": "不限句首，句中提到也算",
+          "path": "trigger.name.anywhere",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": true
+        },
+        "signal_prefix": {
+          "kind": "tristate",
+          "label": "前缀触发",
+          "desc": "以配置的前缀开头。",
+          "follows": "group_trigger",
+          "follows_when": [
+            "mention_or_prefix",
+            "prefix",
+            "prefix_or_mention"
+          ],
+          "path": "trigger.signals.prefix",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": null
+        },
+        "signal_keyword": {
+          "kind": "bool",
+          "label": "关键词插话",
+          "desc": "聊到特定话题时主动接话。",
+          "path": "trigger.signals.keyword",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": false
+        },
+        "keyword_words": {
+          "kind": "words",
+          "label": "听这些词",
+          "empty": "还没有关键词，这一条不会命中",
+          "placeholder": "输入一个关键词，回车添加",
+          "path": "trigger.keyword.words",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": ""
+        },
+        "signal_random": {
+          "kind": "bool",
+          "label": "随机插话",
+          "desc": "按概率随便说两句。骰子在运行时才掷，试听里只标注为「看运行时」。",
+          "path": "trigger.signals.random",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": false
+        },
+        "random_probability": {
+          "kind": "percent",
+          "label": "每条消息",
+          "path": "trigger.random.probability",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 0.02
+        },
+        "trigger_prefixes": {
+          "kind": "words",
+          "label": "触发前缀",
+          "empty": "没有前缀，前缀触发不会命中",
+          "placeholder": "输入一个前缀，回车添加",
+          "path": "trigger.prefixes",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": "!,！,/,／"
+        },
+        "llm_intent_enabled": {
+          "kind": "bool",
+          "label": "让模型判断",
+          "desc": "问一次轻量模型「这句话需要你接话吗」。每条不命中的群消息都会产生一次模型往返，务必配独立的便宜渠道。",
+          "path": "trigger.llm_intent.enabled",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": false
+        },
+        "llm_intent_node_id": {
+          "kind": "text",
+          "label": "判定节点",
+          "path": "trigger.llm_intent.node_id",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": "chat.intent"
+        },
+        "llm_intent_context_messages": {
+          "kind": "number",
+          "label": "带上最近",
+          "unit": "条",
+          "path": "trigger.llm_intent.context_messages",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 8
+        },
+        "llm_intent_max_inflight": {
+          "kind": "number",
+          "label": "同时最多",
+          "unit": "个",
+          "path": "trigger.llm_intent.max_inflight",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 1
+        },
+        "llm_intent_timeout_sec": {
+          "kind": "number",
+          "label": "超时",
+          "unit": "秒",
+          "step": 0.5,
+          "path": "trigger.llm_intent.timeout_sec",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 8.0
+        },
+        "presence_enabled": {
+          "kind": "bool",
+          "label": "在场 / 离场",
+          "desc": "被叫到或刚说过话就算在场。在场时等群里安静下来只判最后一条；离场时先过概率门，掷中了才问模型。",
+          "path": "trigger.presence.enabled",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": false
+        },
+        "presence_window_sec": {
+          "kind": "number",
+          "label": "在场持续",
+          "unit": "秒",
+          "step": 10,
+          "path": "trigger.presence.window_sec",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 90.0
+        },
+        "absent_judge_probability": {
+          "kind": "percent",
+          "label": "离场时去问模型",
+          "path": "trigger.presence.absent_judge_probability",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 0.1
+        },
+        "quiet_wait_sec": {
+          "kind": "number",
+          "label": "安静多久算停",
+          "unit": "秒",
+          "step": 0.5,
+          "path": "trigger.quiet.wait_sec",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 4.0
+        },
+        "quiet_max_wait_sec": {
+          "kind": "number",
+          "label": "最长等",
+          "unit": "秒",
+          "path": "trigger.quiet.max_wait_sec",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 20.0
+        },
+        "proactive_max_replies": {
+          "kind": "number",
+          "label": "主动回复最多",
+          "unit": "次",
+          "path": "trigger.proactive.max_replies",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 3
+        },
+        "proactive_window_sec": {
+          "kind": "number",
+          "label": "统计时长",
+          "unit": "秒",
+          "step": 30,
+          "path": "trigger.proactive.window_sec",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 300.0
+        },
+        "cooldown_group_sec": {
+          "kind": "number",
+          "label": "每群",
+          "unit": "秒",
+          "path": "trigger.cooldown.per_group_sec",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 0.0
+        },
+        "cooldown_user_sec": {
+          "kind": "number",
+          "label": "每人",
+          "unit": "秒",
+          "path": "trigger.cooldown.per_user_sec",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 0.0
+        },
+        "cooldown_exempt_at": {
+          "kind": "bool",
+          "label": "被 @ 时无视冷却",
+          "desc": "有人直接叫 bot，就不该被静默忽略。",
+          "path": "trigger.cooldown.exempt_at",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": true
+        },
+        "admin_users": {
+          "kind": "words",
+          "label": "管理员",
+          "empty": "名单为空，需要审批的操作一律自动拒绝",
+          "placeholder": "输入 open_id（ou_ 开头），回车添加",
+          "path": "permissions.admin_users",
+          "layers": [
+            "platform"
+          ],
+          "default": []
+        },
+        "approval_reply_unique_fallback": {
+          "kind": "bool",
+          "label": "唯一待审批兜底",
+          "desc": "引用了审批卡片却取不到编号时，按「当前唯一待审批」处理。",
+          "path": "approval.reply_unique_fallback",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": false
+        },
+        "approval_bare_verb_unique": {
+          "kind": "bool",
+          "label": "直接回同意",
+          "desc": "不引用卡片、整句只发「同意」时，按当前唯一待审批处理。",
+          "path": "approval.bare_verb_unique",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": true
+        },
+        "enable_image_input": {
+          "kind": "bool",
+          "label": "看图片",
+          "desc": "把图片交给视觉节点识别。",
+          "path": "input.image",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": true
+        },
+        "max_images_per_turn": {
+          "kind": "number",
+          "label": "每轮最多",
+          "unit": "张",
+          "path": "input.max_images_per_turn",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 4
+        },
+        "image_max_bytes": {
+          "kind": "number",
+          "label": "单图上限",
+          "unit": "MB",
+          "step": 1,
+          "scale": 1048576,
+          "path": "input.image_max_bytes",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 10485760
+        },
+        "image_wait_after_text_sec": {
+          "kind": "number",
+          "label": "等图窗口",
+          "unit": "秒",
+          "step": 0.5,
+          "path": "input.image_wait_after_text_sec",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 2.5
+        },
+        "enable_file_input": {
+          "kind": "bool",
+          "label": "读文件",
+          "desc": "读取对方发来的文件内容。",
+          "path": "input.file",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": true
+        },
+        "max_files_per_turn": {
+          "kind": "number",
+          "label": "每轮最多",
+          "unit": "个",
+          "path": "input.max_files_per_turn",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 3
+        },
+        "file_max_bytes": {
+          "kind": "number",
+          "label": "单文件上限",
+          "unit": "MB",
+          "step": 1,
+          "scale": 1048576,
+          "path": "input.file_max_bytes",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 52428800
+        },
+        "file_extra_allowed_extensions": {
+          "kind": "words",
+          "label": "额外放行",
+          "empty": "只收内置白名单里的类型",
+          "placeholder": "输入一个扩展名，回车添加",
+          "path": "input.file_extra_allowed_extensions",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": ""
+        },
+        "enable_audio_input": {
+          "kind": "bool",
+          "label": "听语音",
+          "desc": "把语音原样交给对话用的模型。它的渠道不是 Gemini 格式时只留一句说明。",
+          "path": "input.audio",
+          "layers": [
+            "platform"
+          ],
+          "default": true
+        },
+        "max_audio_per_turn": {
+          "kind": "number",
+          "label": "每轮最多",
+          "unit": "段",
+          "path": "input.max_audio_per_turn",
+          "layers": [
+            "platform"
+          ],
+          "default": 2
+        },
+        "audio_max_bytes": {
+          "kind": "number",
+          "label": "单段上限",
+          "unit": "MB",
+          "step": 1,
+          "scale": 1048576,
+          "path": "input.audio_max_bytes",
+          "layers": [
+            "platform"
+          ],
+          "default": 10485760
+        },
+        "enable_video_input": {
+          "kind": "bool",
+          "label": "看视频",
+          "desc": "把视频原样交给对话用的模型，画面和声音它一起看。很费 token，一秒大约三百。",
+          "path": "input.video",
+          "layers": [
+            "platform"
+          ],
+          "default": true
+        },
+        "max_videos_per_turn": {
+          "kind": "number",
+          "label": "每轮最多",
+          "unit": "个",
+          "path": "input.max_videos_per_turn",
+          "layers": [
+            "platform"
+          ],
+          "default": 1
+        },
+        "video_max_bytes": {
+          "kind": "number",
+          "label": "单个上限",
+          "unit": "MB",
+          "step": 1,
+          "scale": 1048576,
+          "path": "input.video_max_bytes",
+          "layers": [
+            "platform"
+          ],
+          "default": 14680064
+        },
+        "reply_to_trigger": {
+          "kind": "bool",
+          "label": "引用原消息",
+          "desc": "回复时引用触发它的那条消息，群里热闹时能看清在回谁。",
+          "path": "output.reply_to_trigger",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": true
+        },
+        "reply_to_trigger_sources": {
+          "kind": "words",
+          "label": "这些来源才引用",
+          "empty": "一个来源都没有，群里触发的回复都不引用",
+          "placeholder": "输入来源名，回车添加",
+          "path": "output.reply_to_trigger_sources",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": "at,reply,prefix,name"
+        },
+        "message_limit": {
+          "kind": "number",
+          "label": "单条消息",
+          "unit": "字",
+          "step": 100,
+          "path": "output.message_limit",
+          "layers": [
+            "platform"
+          ],
+          "default": 4000
+        },
+        "max_reply_parts": {
+          "kind": "number",
+          "label": "一次最多",
+          "unit": "条",
+          "path": "output.max_reply_parts",
+          "layers": [
+            "platform"
+          ],
+          "default": 8
+        },
+        "history_text_limit": {
+          "kind": "number",
+          "label": "历史里每条",
+          "unit": "字",
+          "step": 50,
+          "path": "output.history_text_limit",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 400
+        },
+        "enable_reply_streaming": {
+          "kind": "bool",
+          "label": "边写边显示",
+          "desc": "模型一边写，回答一边出现在一张卡片里，写完这张卡片就是回复。关着是等它写完再整条发。",
+          "path": "output.streaming",
+          "layers": [
+            "platform"
+          ],
+          "default": false
+        },
+        "enable_task_card": {
+          "kind": "bool",
+          "label": "长任务卡片",
+          "desc": "模型给一件事列了步骤，就发一张卡片跟着显示做到第几步、正在用什么工具、用了多久，答案也写在这张卡片上。",
+          "path": "output.task_card",
+          "layers": [
+            "platform"
+          ],
+          "default": true
+        },
+        "enable_reply_charts": {
+          "kind": "bool",
+          "label": "图表",
+          "desc": "模型在回答里给的数据画成折线图、柱状图、饼图。关着时显示成一段代码。",
+          "path": "output.charts",
+          "layers": [
+            "platform"
+          ],
+          "default": true
+        },
+        "enable_image_grid": {
+          "kind": "bool",
+          "label": "多图拼成一组",
+          "desc": "一条回复带两张以上图片时拼在一张卡片里。关着是一张一条。",
+          "path": "output.image_grid",
+          "layers": [
+            "platform"
+          ],
+          "default": true
+        },
+        "enable_reactions": {
+          "kind": "bool",
+          "label": "表情回复",
+          "desc": "在对方的消息上贴一个表情。",
+          "path": "extensions.reactions",
+          "layers": [
+            "platform"
+          ],
+          "default": true
+        },
+        "enable_working_mark": {
+          "kind": "bool",
+          "label": "处理中提示",
+          "desc": "接下一条直接找它的消息后，先在那条消息上贴「敲键盘」，回复发出去就撤掉。",
+          "path": "extensions.working_mark",
+          "layers": [
+            "platform"
+          ],
+          "default": true
+        },
+        "enable_preempt": {
+          "kind": "bool",
+          "label": "抢答",
+          "desc": "上一条还没答完就来了新消息时，放弃旧的去答新的。",
+          "path": "extensions.preempt",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": false
+        },
+        "enable_echo": {
+          "kind": "bool",
+          "label": "跟复读",
+          "desc": "连着几个人刷同一句时，也跟一条。",
+          "path": "extensions.echo.enabled",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": false
+        },
+        "echo_threshold": {
+          "kind": "number",
+          "label": "连续",
+          "unit": "条才跟",
+          "path": "extensions.echo.threshold",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 3
+        },
+        "echo_max_length": {
+          "kind": "number",
+          "label": "最长",
+          "unit": "字",
+          "path": "extensions.echo.max_text_length",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 30
+        },
+        "echo_window_sec": {
+          "kind": "number",
+          "label": "时间窗",
+          "unit": "秒",
+          "path": "extensions.echo.window_sec",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 120.0
+        },
+        "echo_cooldown_sec": {
+          "kind": "number",
+          "label": "跟完歇",
+          "unit": "秒",
+          "path": "extensions.echo.cooldown_sec",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 90.0
+        },
+        "sticker_send_probability": {
+          "kind": "number",
+          "label": "每轮出现概率",
+          "step": 0.05,
+          "max": 1,
+          "path": "extensions.sticker.send_probability",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 0.2
+        },
+        "sticker_prompt_limit": {
+          "kind": "number",
+          "label": "最多列出",
+          "unit": "张",
+          "path": "extensions.sticker.prompt_limit",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 60
+        },
+        "sticker_repeat_window_sec": {
+          "kind": "number",
+          "label": "同图间隔",
+          "unit": "秒",
+          "step": 60,
+          "path": "extensions.sticker.repeat_window_sec",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 1800
+        },
+        "enable_queue": {
+          "kind": "bool",
+          "label": "启用队列",
+          "desc": "按顺序一条条处理，避免同时开好几个对话。",
+          "path": "queue.enabled",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": false
+        },
+        "queue_workers": {
+          "kind": "number",
+          "label": "worker",
+          "unit": "个",
+          "path": "queue.workers",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 4
+        },
+        "queue_interval": {
+          "kind": "number",
+          "label": "间隔",
+          "unit": "秒",
+          "step": 0.5,
+          "path": "queue.interval_sec",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 2.0
+        },
+        "queue_wait_for_reply": {
+          "kind": "bool",
+          "label": "等回复",
+          "desc": "等上一条真的回完再取下一条，而不是发出去就算完。",
+          "path": "queue.wait_for_reply",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": false
+        },
+        "queue_reply_timeout": {
+          "kind": "number",
+          "label": "超时",
+          "unit": "秒",
+          "step": 10,
+          "path": "queue.reply_timeout_sec",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 120.0
+        },
+        "group_history_max": {
+          "kind": "number",
+          "label": "每群",
+          "unit": "条",
+          "path": "history.group_max",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 20
+        },
+        "group_history_undelivered_ratio": {
+          "kind": "number",
+          "label": "上限倍数",
+          "unit": "倍",
+          "step": 0.5,
+          "path": "history.undelivered_ratio",
+          "layers": [
+            "global",
+            "platform"
+          ],
+          "default": 1.0
+        }
+      }
     }
   }
 }

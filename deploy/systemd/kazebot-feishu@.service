@@ -1,0 +1,44 @@
+[Unit]
+Description=Kazebot Feishu Adapter (%i)
+After=network-online.target kazebot@%i.service
+Wants=network-online.target
+# Supervisor 不在时飞书侧收到消息也交不出去，一起停
+BindsTo=kazebot@%i.service
+
+[Service]
+Type=simple
+User=kazebot
+Group=kazebot
+WorkingDirectory=/opt/kazebot-data/%i
+Environment=PYTHONPATH=/opt/kazebot
+Environment=CLONOTH_WORKSPACE=/opt/kazebot-data/%i
+# 和 kazebot@ 同一个清单位置：数据根按它认，共享表情包库和共享组的配置才算工作区里的受信链接
+Environment=CLONOTH_INSTANCES_FILE=/opt/kazebot-data/instances.yaml
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/opt/kazebot-data/%i/.env
+ExecStart=/opt/kazebot/.venv/bin/python /opt/kazebot/feishu_bot.py
+Restart=always
+RestartSec=3
+# 78 是实例没声明接飞书，或者应用凭证没配、飞书不认，重启也起不来，停住等人
+RestartPreventExitStatus=78
+KillMode=mixed
+TimeoutStopSec=20
+
+ProtectSystem=strict
+ReadWritePaths=/opt/kazebot-data/%i
+# 表情包库是几个实例共用的一份，工作区里那个 data/stickers 只是软链；
+# systemd 按真实路径判权限，不放开共享目录进程就打不开库文件。
+ReadWritePaths=/opt/kazebot-data/stickers
+# 加入共享配置组的实例，config/ 是指到这下面的链接。前面的 - 是目录还没建时照常启动。
+ReadWritePaths=-/opt/kazebot-data/shared
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+
+[Install]
+WantedBy=multi-user.target

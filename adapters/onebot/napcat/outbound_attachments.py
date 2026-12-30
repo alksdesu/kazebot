@@ -6,21 +6,21 @@ import asyncio
 import contextlib
 import hashlib
 import time
-import uuid
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional
 from nonebot.adapters.onebot.v11 import Bot, MessageSegment
 from ..config import CLONOTH_WORKSPACE, IMAGE_FORWARD_MERGE_NICKNAME
 from ..live_config import live
 from .. import local_source
+from adapters._shared import progress_notice
 from adapters._shared.send_guard import (
     AttachmentBatchError,
     IdempotencyClaim,
     OutboundSendContext,
     SendContractError,
+    adopt_delivery_context,
     image_content_identity,
 )
-from engine.tool_step import progress_tool_names
 from ..send_contract import classify_send_exception, make_idempotency_key
 
 from . import common, history, identity, media, models, proactive, queueing, routing, sending, state
@@ -121,7 +121,7 @@ async def _send_attachment_path(
                 if resolved is None else IdempotencyClaim(key, False, resolved)
             )
         if not claim.acquired:
-            await task_receipts.report(context, target, "file", key, "sent" if claim.state == "sent" else "unknown")
+            await task_receipts.report(context, target, "file", key, task_receipts.claimed_status(claim.state))
             return f"idempotent:{key}"
         errors: list[BaseException] = []
         file_path = str(path.resolve())
@@ -186,7 +186,7 @@ async def _send_attachment_path(
             if resolved is None else IdempotencyClaim(key, False, resolved)
         )
     if not claim.acquired:
-        await task_receipts.report(context, target, "file", key, "sent" if claim.state == "sent" else "unknown")
+        await task_receipts.report(context, target, "file", key, task_receipts.claimed_status(claim.state))
         return f"idempotent:{key}"
     file_str = await asyncio.to_thread(sending._base64_source, raw_bytes)
 
@@ -295,7 +295,7 @@ async def _try_send_images_as_forward(
         else:
             claim = IdempotencyClaim(key, False, resolved)
     if not claim.acquired:
-        await task_receipts.report(context, target, "file", key, "sent" if claim.state == "sent" else "unknown", len(nodes))
+        await task_receipts.report(context, target, "file", key, task_receipts.claimed_status(claim.state), len(nodes))
         return True
     call_timeout = min(240.0, max(60.0, len(nodes) * 45.0))
 
@@ -710,10 +710,7 @@ async def _set_message_react(bot: Bot, event: Any, emoji_id: str, enabled: bool)
         return False
 
 
-def _progress_mentions_search(record: str) -> bool:
-    """进度记录点到的工具里有没有联网搜索。"""
-    # 只认工具名：读 tools/web_search.py、查 WEB_SEARCH_PROVIDER 时搜索工具的名字只出现在摘要里，不是在搜。
-    return any(name in common._SEARCH_TOOLS for name in progress_tool_names(record))
+_progress_mentions_search = progress_notice.mentions_search
 
 
 async def _maybe_send_search_progress_notice(
@@ -721,51 +718,23 @@ async def _maybe_send_search_progress_notice(
     target: Dict[str, Any],
     platform_data: Dict[str, Any],
 ) -> None:
-    """在 QQ 侧为长搜索任务发送低频可见进度提示。至多两条：开工一条，久等一条。"""
-    now = time.time()
-    # 答案已经在投递路上就闭嘴：两者同一秒并发时，「还在搜索」会紧贴着结果出现。
-    if platform_data.get("_qq_final_reply_sent"):
-        return
-    request_identity = str(
-        platform_data.setdefault("_qq_search_request_identity", uuid.uuid4().hex)
+    """在 QQ 侧为长搜索任务发送低频可见进度提示。"""
+    notice = progress_notice.due_search_notice(
+        platform_data, ambient=platform_data.get("_response_purpose") == "ambient",
     )
+    if notice is None:
+        return
     context = proactive._request_send_context(
-        "search-progress", request_identity,
-        str(target.get("conversation_key") or ""),
+        "search-progress", notice.request, str(target.get("conversation_key") or ""),
     )
-    if not platform_data.get("_qq_search_notice_sent"):
-        platform_data["_qq_search_notice_sent"] = True
-        platform_data["_qq_search_notice_started_at"] = now
-        try:
-            await sending._send_qq_message(
-                bot, target, common._SEARCH_PROGRESS_FIRST_NOTICE,
-                send_context=context.child("first"),
-            )
-        except Exception:
-            common.logger.debug("send QQ search progress notice failed", exc_info=True)
-        return
-
-    if platform_data.get("_qq_search_still_notice_sent"):
-        return
-    started_at = float(platform_data.get("_qq_search_notice_started_at") or now)
-    waited = now - started_at
-    if waited < common._SEARCH_PROGRESS_STILL_RUNNING_DELAY_SEC:
-        return
-    platform_data["_qq_search_still_notice_sent"] = True
     try:
-        await sending._send_qq_message(
-            bot, target,
-            common._SEARCH_PROGRESS_STILL_RUNNING_NOTICE.format(waited=int(waited)),
-            send_context=context.child("still"),
-        )
+        await sending._send_qq_message(bot, target, notice.text, send_context=context.child(notice.stage))
     except Exception:
-        common.logger.debug("send QQ search still-running notice failed", exc_info=True)
+        common.logger.debug("send QQ search progress notice failed: stage=%s", notice.stage, exc_info=True)
 
 
 def _apply_delivery_context(target: Dict[str, Any], context: OutboundSendContext) -> None:
-    purpose = getattr(context, "purpose", "direct")
-    if purpose == "ambient" or "_response_purpose" not in target:
-        target["_response_purpose"] = purpose
-    reply_ref = str(getattr(context, "reply_message_id", "") or "")
-    if reply_ref and reply_ref.lstrip("-").isdigit():
+    reply_ref = adopt_delivery_context(target, context)
+    # 目标自己带着引用的不换：打断接进来的新消息把触发换成了它，核心记着的还是被打断的那条。
+    if reply_ref.lstrip("-").isdigit() and not target.get("reply_message_id"):
         target["reply_message_id"] = int(reply_ref)

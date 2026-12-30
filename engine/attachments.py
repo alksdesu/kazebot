@@ -1,7 +1,7 @@
 """Attachment handling utilities for multimodal message support.
 
-All image data in the system is stored as files under data/attachments/.
-Messages reference images via file:// URLs (e.g. file://data/attachments/xxx/yyy.png).
+All image, audio and video data in the system is stored as files under data/attachments/.
+Messages reference them via file:// URLs (e.g. file://data/attachments/xxx/yyy.png).
 Before sending to the LLM provider, file:// refs are resolved to base64 data URLs.
 """
 from __future__ import annotations
@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import config_layout
+from providers.base import MEDIA_KINDS, MEDIA_PART, media_kind, media_part, media_part_source
 from real_paths import real_path
 
 
@@ -39,6 +40,9 @@ _MIME_MAP = {
 
 # 单图最大 10 MB
 _MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
+# Gemini 的内联请求总共 20 MB，base64 之后还要涨三分之一。
+MEDIA_INLINE_MAX_BYTES = 14 * 1024 * 1024
 
 # LLM 图片压缩参数
 _MAX_LONG_EDGE = 1024
@@ -144,6 +148,42 @@ def sniff_image_mime(content: bytes) -> str:
     if head.startswith(b"BM"):
         return "image/bmp"
     return ""
+
+
+_MEDIA_MIME_BY_CONTAINER = {
+    "audio": {
+        "ogg": "audio/ogg", "mp4": "audio/mp4", "webm": "audio/webm", "wav": "audio/wav",
+        "flac": "audio/flac", "mpeg": "audio/mpeg", "aac": "audio/aac",
+    },
+    "video": {"mp4": "video/mp4", "quicktime": "video/quicktime", "webm": "video/webm"},
+}
+
+
+def _media_container(head: bytes) -> str:
+    if head.startswith(b"OggS"):
+        return "ogg"
+    if head[4:8] == b"ftyp":
+        return "quicktime" if head[8:12] == b"qt  " else "mp4"
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return "webm"
+    if head.startswith(b"RIFF") and head[8:12] == b"WAVE":
+        return "wav"
+    if head.startswith(b"fLaC"):
+        return "flac"
+    if head.startswith(b"ID3"):
+        return "mpeg"
+    # 帧同步字：十一个 1 打头的是 MPEG 音频，其中 layer 两位全 0 的是 ADTS 封装的 AAC。
+    if len(head) > 1 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0:
+        return "aac" if head[1] & 0xF6 == 0xF0 else "mpeg"
+    return ""
+
+
+def sniff_media_mime(content: bytes, kind: str) -> str:
+    """文件头认出的容器配上它该是 audio 还是 video，给出 MIME；认不出、或者这个容器装不了这一类，给空串。
+
+    同一个容器两类都装得下（ogg、mp4、webm），光看文件头分不出来，所以类别由调用方说。
+    """
+    return _MEDIA_MIME_BY_CONTAINER.get(kind, {}).get(_media_container(bytes(content[:16])), "")
 
 
 def _looks_like_svg(data: bytes) -> bool:
@@ -269,13 +309,21 @@ def save_attachment(
     }
 
 
+def _media_attachment_part(att: dict[str, Any], path: str, kind: str) -> dict[str, Any]:
+    """音视频附件的内容块。MIME 和声明的类别对不上的只留一行引用，不当本体发。"""
+    mime = _sanitize_mime(str(att.get("mime_type") or "")) or _guess_mime(Path(path).suffix)
+    if media_kind(mime) != kind:
+        return {"type": "text", "text": f"[Attached {kind}: {att.get('name') or Path(path).name} | path: {path}]"}
+    return media_part(f"{_FILE_SCHEME}{path}", mime)
+
+
 def attachments_to_content_parts(
     attachments: list[dict[str, Any]],
     workspace_root: Path | None = None,  # [2026-04-22] 用于解析文本文件的完整路径并读取内容
 ) -> list[dict[str, Any]]:
     """Convert attachment dicts to OpenAI multimodal content parts.
 
-    Images use file:// references (resolved to base64 later by prepare_messages_for_llm).
+    Images, audio and video use file:// references (resolved to base64 later by prepare_messages_for_llm).
     Text files (<=100KB) are read and injected inline; larger files get metadata-only reference.
     Only paths under data/ are accepted.
     """
@@ -290,6 +338,10 @@ def attachments_to_content_parts(
             continue
 
         att_type = str(att.get("type") or "").strip()
+
+        if att_type in MEDIA_KINDS:
+            parts.append(_media_attachment_part(att, path, att_type))
+            continue
 
         # 小文件直接注入正文，省一轮 read_file；超过 100KB 只给路径，免得撑爆上下文。
         if att_type == "file":
@@ -376,15 +428,13 @@ def build_multimodal_content(
     att_parts = attachments_to_content_parts(attachments, workspace_root=workspace_root)
     if not att_parts:
         return text
-    # Collect image paths from attachments for inline annotation
-    _img_paths = [
-        str(a.get("path", ""))
-        for a in attachments
-        if str(a.get("type", "")).strip() != "file" and a.get("path")
-    ]
-    _annotated = text
-    if _img_paths:
-        _annotated = text + "\n[Attached images: " + ", ".join(_img_paths) + "]"
+    # 路径跟在正文后面：模型之后要再打开这些文件，得知道它们在哪。
+    paths: dict[str, list[str]] = {}
+    for a in attachments:
+        kind = str(a.get("type", "")).strip()
+        if kind != "file" and a.get("path"):
+            paths.setdefault(kind if kind in MEDIA_KINDS else "images", []).append(str(a["path"]))
+    _annotated = text + "".join(f"\n[Attached {label}: {', '.join(found)}]" for label, found in paths.items())
     parts: list[dict[str, Any]] = [{"type": "text", "text": _annotated}]
     parts.extend(att_parts)
     return parts
@@ -403,6 +453,10 @@ async def abuild_multimodal_content(
 
 def _is_image_part(part: Any) -> bool:
     return isinstance(part, dict) and part.get("type") in IMAGE_PART_TYPES
+
+
+def _is_media_part(part: Any) -> bool:
+    return isinstance(part, dict) and part.get("type") == MEDIA_PART
 
 
 def _without_image_parts(content: list[Any], placeholder: str) -> list[Any] | str:
@@ -433,6 +487,24 @@ def strip_image_blocks(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
+def _media_note(part: Any) -> dict[str, Any]:
+    url, mime = media_part_source(part)
+    kind = media_kind(mime) or "media"
+    where = f" | path: {url[len(_FILE_SCHEME):]}" if url.startswith(_FILE_SCHEME) else ""
+    return {"type": "text", "text": f"[Attached {kind} not sent: this model's request format takes no {kind}{where}]"}
+
+
+def describe_media_blocks(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """发给不收音视频的请求格式之前，把音视频块换成一行说明，原列表不动。"""
+    result: list[dict[str, Any]] = []
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list) and any(_is_media_part(part) for part in content):
+            message = {**message, "content": [_media_note(part) if _is_media_part(part) else part for part in content]}
+        result.append(message)
+    return result
+
+
 def _strip_image_parts_for_assistant(content: list[dict[str, Any]]) -> list[dict[str, Any]] | str:
     """Claude API 不收带图片块的 assistant turn（'image' blocks are not permitted within assistant turns）。"""
     return _without_image_parts(content, "[image attachment]")
@@ -442,7 +514,7 @@ def prepare_messages_for_llm(
     messages: list[dict[str, Any]],
     workspace_root: Path,
 ) -> list[dict[str, Any]]:
-    """Return a copy of messages with file:// image refs resolved to base64 data URLs.
+    """Return a copy of messages with file:// image, audio and video refs resolved to base64 data URLs.
 
     Also strips image blocks from assistant messages (Claude API restriction).
 
@@ -480,55 +552,48 @@ def prepare_messages_for_llm(
             result.append(msg)
             continue
 
-        # --- user / system 等消息：正常解析 file:// 引用 ---
-        needs_resolve = any(
-            isinstance(part, dict)
-            and part.get("type") == "image_url"
-            and isinstance(part.get("image_url"), dict)
-            and str(part["image_url"].get("url", "")).startswith(_FILE_SCHEME)
-            for part in content
-        )
-
-        if not needs_resolve:
+        if not any(_file_backed(part) for part in content):
             result.append(msg)
             continue
 
         new_msg = dict(msg)
-        new_content: list[dict[str, Any]] = []
-        for part in content:
-            if (
-                isinstance(part, dict)
-                and part.get("type") == "image_url"
-                and isinstance(part.get("image_url"), dict)
-            ):
-                url = str(part["image_url"].get("url", ""))
-                if url.startswith(_FILE_SCHEME):
-                    rel_path = url[len(_FILE_SCHEME):]
-                    if rel_path in cache:
-                        resolved = cache[rel_path]
-                    else:
-                        resolved = _resolve_file_url(url, workspace_root)
-                        cache[rel_path] = resolved
-                    if resolved:
-                        new_content.append({
-                            "type": "image_url",
-                            "image_url": {"url": resolved},
-                        })
-                    else:
-                        # [缺陷修复] 解析失败时注入占位文本，让 LLM 知道用户发过图片。
-                        # 之前是完全静默跳过，LLM 完全不知道用户发了图片，导致回复不连贯。
-                        # 原样传递 file:// URL 会导致 API 报 octet-stream 错误，所以不能保留原 URL。
-                        _logger.warning("attachment resolve failed, injecting placeholder: %s", rel_path)
-                        new_content.append({
-                            "type": "text",
-                            "text": "[Image unavailable]",
-                        })
-                    continue  # 无论成功失败都 continue，不 fallback 到 append(part)
-            new_content.append(part)  # 非 file:// 的 part 原样保留
-        new_msg["content"] = new_content
+        new_msg["content"] = [
+            _resolved_part(part, _file_backed(part), workspace_root, cache) if _file_backed(part) else part
+            for part in content
+        ]
         result.append(new_msg)
 
     return result
+
+
+def _file_backed(part: Any) -> str:
+    """这个内容块引用的 file:// 地址；不是文件引用给空串。"""
+    if isinstance(part, dict) and part.get("type") == "image_url" and isinstance(part.get("image_url"), dict):
+        url = str(part["image_url"].get("url", ""))
+    else:
+        url = media_part_source(part)[0]
+    return url if url.startswith(_FILE_SCHEME) else ""
+
+
+def _resolved_part(
+    part: dict[str, Any], url: str, workspace_root: Path, cache: dict[str, str | None],
+) -> dict[str, Any]:
+    """file:// 引用换成带本体的块。读不出来换成一句占位：原样留着 file:// 接口会报错，悄悄丢掉模型又不知道这里有过东西。"""
+    rel_path = url[len(_FILE_SCHEME):]
+    mime = media_part_source(part)[1]
+    if rel_path not in cache:
+        cache[rel_path] = (
+            _resolve_media_url(url, mime, workspace_root) if _is_media_part(part)
+            else _resolve_file_url(url, workspace_root)
+        )
+    resolved = cache[rel_path]
+    if not resolved:
+        _logger.warning("attachment resolve failed, injecting placeholder: %s", rel_path)
+        label = (media_kind(mime) or "media").capitalize() if _is_media_part(part) else "Image"
+        return {"type": "text", "text": f"[{label} unavailable]"}
+    if _is_media_part(part):
+        return media_part(resolved, mime)
+    return {"type": "image_url", "image_url": {"url": resolved}}
 
 
 def _compress_image_for_llm(data: bytes, mime: str) -> tuple[bytes, str]:
@@ -628,3 +693,21 @@ def _resolve_file_url(url: str, workspace_root: Path) -> str | None:
 
     b64 = base64.b64encode(data).decode("ascii")
     return f"data:{mime};base64,{b64}"
+
+
+def _resolve_media_url(url: str, mime: str, workspace_root: Path) -> str | None:
+    """音视频的 file:// 地址读成 data URL。不在 data/ 下、读不了、空的或者超过内联上限都给 None。"""
+    rel_path = url[len(_FILE_SCHEME):]
+    path = resolve_attachment_file(workspace_root, rel_path)
+    if path is None or not media_kind(mime):
+        return None
+    try:
+        # 先看大小再读：上限之外的文件不值得整份进内存。
+        oversized = path.stat().st_size > MEDIA_INLINE_MAX_BYTES
+        data = b"" if oversized else path.read_bytes()
+    except OSError:
+        return None
+    if oversized or len(data) > MEDIA_INLINE_MAX_BYTES:
+        _logger.warning("media too large to send inline, skipping: %s", rel_path)
+        return None
+    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}" if data else None

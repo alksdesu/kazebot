@@ -29,10 +29,12 @@ from engine.builtin.knowledge_inject import (
     _short_text,
     memory_entry_constant,
     memory_entry_enabled,
+    namespace_origin,
     skill_files,
 )
 from engine.builtin.memory_extract import _format_transcript_for_extract
 from engine import memory_subjects
+from engine.memory_origin import TASK_ORIGIN_KEY
 from engine.memory_expiry import (
     REVIEWED_AT,
     entry_expired,
@@ -503,6 +505,7 @@ class DreamHandler:
                 instruction=f"整理 {subject} 的人物档案。subject 参数一律填 {subject}。\n\n{instruction}",
                 node_id=node_id,
                 subject=subject,
+                origin=namespace_origin(workspace_root, namespace),
             )
             if task_id:
                 created.append(task_id)
@@ -546,6 +549,7 @@ class DreamHandler:
             now=now,
             namespace=namespace,
             instruction=instruction,
+            origin=namespace_origin(workspace_root, namespace),
         )
         if task_id:
             self._remember_review(reviews, task_id, namespace, review)
@@ -576,6 +580,7 @@ class DreamHandler:
         instruction: str,
         node_id: str = "",
         subject: str = "",
+        origin: str = "",
     ) -> str:
         """Create the final system.dream task and return its task id."""
         create_task = ctx.get("create_task")
@@ -614,6 +619,7 @@ class DreamHandler:
                         "use_context": False,
                         # 会话键本身就是档案目录；这里再点一次名，记忆工具寻址不只押在会话键这一条路上。
                         **({"memory_hints": {"subjects": [subject]}} if subject else {}),
+                        **({TASK_ORIGIN_KEY: origin} if origin else {}),
                     },
                 },
                 continuation={},

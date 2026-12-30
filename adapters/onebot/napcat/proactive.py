@@ -497,7 +497,7 @@ async def _send_forward_nodes(
             if resolved is None else IdempotencyClaim(key, False, resolved)
         )
     if not claim.acquired:
-        await task_receipts.report(context, target_dict, "message", key, "sent" if claim.state == "sent" else "unknown")
+        await task_receipts.report(context, target_dict, "message", key, task_receipts.claimed_status(claim.state))
         return
 
     async def send_forward() -> Any:

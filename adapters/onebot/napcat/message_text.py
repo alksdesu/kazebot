@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import logging
 import asyncio
-import datetime as dt
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping
 from nonebot.adapters.onebot.v11 import Bot, Event, Message
+from adapters._shared.inbound_text import format_hhmm
 from ..faces import face_display_name
 from ..live_config import live
 
@@ -17,12 +17,7 @@ from . import anonymize, common, identity, inbound, models, state
 logger = logging.getLogger("nonebot.plugin.clonoth_agent")
 
 
-def _format_hhmm(timestamp: Optional[int]) -> str:
-    """把 OneBot 秒级时间戳格式化为入口节点要求的 HH:MM。"""
-    try:
-        return dt.datetime.fromtimestamp(int(timestamp or time.time()), common._CST).strftime("%H:%M")
-    except Exception:
-        return dt.datetime.now(common._CST).strftime("%H:%M")
+_format_hhmm = format_hhmm
 
 
 def _compact_text(text: str, limit: int | None = None) -> str:

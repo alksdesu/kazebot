@@ -46,6 +46,7 @@ WRITABLE_UNIT = REPO_ROOT / "deploy" / "systemd" / "kazebot-writable@.service"
 UNIT_DIR = REPO_ROOT / "deploy" / "systemd"
 INSTALLER = REPO_ROOT / "deploy" / "install_provision.sh"
 NEW_INSTANCE = REPO_ROOT / "deploy" / "new_instance.sh"
+ADD_CHANNEL = REPO_ROOT / "deploy" / "add_channel.sh"
 CLOUDFLARED = REPO_ROOT / "deploy" / "cloudflared_ingress.py"
 POLKIT = REPO_ROOT / "deploy" / "polkit" / "49-kazebot-provision.rules"
 INSTALL_DOC = REPO_ROOT / "deploy" / "INSTALL.md"
@@ -109,10 +110,6 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path / "workspace"
 
 
-def _qq() -> PlatformDescriptor:
-    return provisioning.resolve_platform("qq")
-
-
 @contextmanager
 def _extra_platform(platform_id: str, **fields: Any) -> Iterator[PlatformDescriptor]:
     platform = PlatformDescriptor(
@@ -151,11 +148,11 @@ def test_a_name_that_is_already_a_shared_directory_is_refused() -> None:
         provisioning.validate_instance_id("stickers")
 
 
-def test_the_instance_name_regex_is_the_same_word_for_word_in_all_six_places() -> None:
-    # 六处各写一遍，宽的那一处说了算。放宽任意一处都要连带改另外五处。
+def test_the_instance_name_regex_is_the_same_word_for_word_everywhere_it_is_written() -> None:
+    # 每处各写一遍，宽的那一处说了算。放宽任意一处都要连带改其余几处。
     shape = "[a-z][a-z0-9_]{1,31}|[1-9][0-9]{4,10}"
     assert shape == provisioning.INSTANCE_ID_PATTERN
-    for path in (SCRIPT, POLKIT, CLOUDFLARED, NEW_INSTANCE, INSTALLER):
+    for path in (SCRIPT, POLKIT, CLOUDFLARED, NEW_INSTANCE, INSTALLER, ADD_CHANNEL):
         assert shape in _script_code(path), f"{path.name} 里的实例名正则和 provisioning.py 对不上"
 
 
@@ -197,50 +194,68 @@ def test_an_account_that_does_not_fit_the_platform_is_refused(account: str) -> N
 
 
 @pytest.mark.parametrize("body,expected", [
-    ({"platform": "qq", "account": " 1000000002 "}, ("qq", "1000000002")),
-    ({"platform": "onebot", "account": "1000000002"}, ("qq", "1000000002")),
-    ({"platform": "qq"}, ("qq", "")),
-    ({"account": "1000000002"}, ("qq", "1000000002")),
-    ({"platform": "", "account": ""}, ("qq", "")),
-    ({}, ("qq", "")),
+    ({"accounts": {"qq": " 1000000002 "}}, {"qq": "1000000002"}),
+    ({"accounts": {"  QQ  ": "1000000002"}}, {"qq": "1000000002"}),
+    ({"accounts": {"onebot": "1000000002"}}, {"qq": "1000000002"}),
+    ({"accounts": {"qq": ""}}, {"qq": ""}),
+    ({"accounts": {"qq": None}}, {"qq": ""}),
+    ({"accounts": None}, {"qq": ""}),
+    ({}, {"qq": ""}),
 ])
-def test_the_request_says_which_platform_and_which_account(
-    body: dict[str, Any], expected: tuple[str, str],
+def test_the_request_says_which_channels_and_which_accounts(
+    body: dict[str, Any], expected: dict[str, str],
 ) -> None:
-    platform, account = provisioning.platform_account_from(body)
-    assert (platform.id, account) == expected
+    assert provisioning.accounts_from(body) == expected
 
 
-@pytest.mark.parametrize("legacy,expected", [
-    ({"qq": " 1000000002 "}, ("qq", "1000000002")),
-    ({"  QQ  ": "1000000002"}, ("qq", "1000000002")),
-    ({"qq": "1000000002", "telegram": ""}, ("qq", "1000000002")),
-    ({"qq": ""}, ("qq", "")),
-    ({}, ("qq", "")),
+def test_several_channels_keep_the_order_the_request_gave() -> None:
+    with _extra_platform("elsewhere"):
+        accounts = provisioning.accounts_from({"accounts": {"elsewhere": " 1000000001 ", "qq": "1000000002"}})
+
+    assert list(accounts.items()) == [("elsewhere", "1000000001"), ("qq", "1000000002")]
+
+
+@pytest.mark.parametrize("body,expected", [
+    ({"platform": "qq", "account": " 1000000002 "}, {"qq": "1000000002"}),
+    ({"platform": "onebot", "account": "1000000002"}, {"qq": "1000000002"}),
+    ({"platform": "qq"}, {"qq": ""}),
+    ({"account": "1000000002"}, {"qq": "1000000002"}),
+    ({"platform": "", "account": ""}, {"qq": ""}),
 ])
 def test_an_old_console_still_gets_its_one_platform_through(
-    legacy: dict[str, str], expected: tuple[str, str],
+    body: dict[str, Any], expected: dict[str, str],
 ) -> None:
-    # 没刷新页面的控制台还发着「平台 id: 账号」的映射，只填了一项时照认。
-    platform, account = provisioning.platform_account_from({"accounts": legacy})
-    assert (platform.id, account) == expected
+    # 没刷新页面的控制台还发着单独的 platform 加 account。
+    assert provisioning.accounts_from(body) == expected
 
 
-def test_an_old_console_asking_for_two_platforms_at_once_is_refused() -> None:
-    # 替它挑一个就是猜，猜错开出来的实例跑的是另一个平台。
-    with pytest.raises(provisioning.ProvisionError, match="一个实例只跑一个平台"):
-        provisioning.platform_account_from({"accounts": {"qq": "1000000002", "telegram": "@yu"}})
+def test_the_mapping_wins_over_the_single_platform_fields() -> None:
+    body = {"platform": "qq", "account": "1000000002", "accounts": {"qq": "1000000003"}}
+    assert provisioning.accounts_from(body) == {"qq": "1000000003"}
 
 
-def test_the_new_fields_win_over_an_old_accounts_mapping() -> None:
-    body = {"platform": "qq", "account": "1000000002", "accounts": {"telegram": "@yu"}}
-    platform, account = provisioning.platform_account_from(body)
-    assert (platform.id, account) == ("qq", "1000000002")
-
-
-def test_accounts_must_be_a_mapping_of_platform_to_account() -> None:
+@pytest.mark.parametrize("accounts", [[("qq", "1000000002")], "qq", 1000000002, {}])
+def test_accounts_must_be_a_mapping_that_names_a_channel(accounts: object) -> None:
     with pytest.raises(provisioning.ProvisionError, match="平台 id"):
-        provisioning.platform_account_from({"accounts": [("qq", "1000000002")]})
+        provisioning.accounts_from({"accounts": accounts})
+
+
+@pytest.mark.parametrize("name", ["", "   ", None])
+def test_a_channel_without_a_platform_id_is_refused(name: object) -> None:
+    # 空着的名字落到默认的 QQ 上，等于替请求挑了一个它没说的渠道。
+    with pytest.raises(provisioning.ProvisionError, match="没写平台 id"):
+        provisioning.accounts_from({"accounts": {name: "1000000002"}})
+
+
+def test_a_platform_asked_for_twice_under_two_names_is_refused() -> None:
+    # 认哪一个号都是猜。
+    with pytest.raises(provisioning.ProvisionError, match="写了两遍"):
+        provisioning.accounts_from({"accounts": {"qq": "1000000002", "onebot": "1000000003"}})
+
+
+def test_one_unknown_channel_refuses_the_whole_request() -> None:
+    with pytest.raises(provisioning.ProvisionError, match="不认识的平台"):
+        provisioning.accounts_from({"accounts": {"qq": "1000000002", "telegram": "@yu"}})
 
 
 # ── 端口与序号 ──
@@ -350,7 +365,7 @@ def test_legacy_roster_without_idx_still_loads(workspace: Path) -> None:
     assert rows[0]["idx"] == 0
     assert rows[1]["idx"] == -1
     assert rows[1]["path"] == "/i/1000000002"
-    assert (rows[1]["platform"], rows[1]["account"]) == ("qq", "1000000002")
+    assert rows[1]["accounts"] == {"qq": "1000000002"}
 
 
 # ── 计划与脚手架 ──
@@ -363,10 +378,10 @@ def test_plan_refuses_a_name_already_on_the_roster(workspace: Path) -> None:
 
 def test_plan_refuses_an_account_another_instance_already_holds(workspace: Path) -> None:
     # 同一个号两边登会互相踢下线，数据也会分成两份。
-    save_instance(workspace, instance_id="rong", label="主号", idx=0, platform="qq", account="1000000001")
+    save_instance(workspace, instance_id="rong", label="主号", idx=0, accounts={"qq": "1000000001"})
     with pytest.raises(provisioning.ProvisionError, match="已经归实例 主号 管了"):
         provisioning.plan_instance(
-            workspace, instance_id="koki", label="", platform=_qq(), account="1000000001",
+            workspace, instance_id="koki", label="", accounts={"qq": "1000000001"},
         )
 
 
@@ -378,20 +393,20 @@ def test_plan_refuses_an_account_another_instance_already_holds(workspace: Path)
 ])
 def test_plan_refuses_a_held_account_however_it_was_typed(workspace: Path, body: dict[str, Any]) -> None:
     # 请求体里的写法拦不住冲突检查：解析请求和清单查询走的是同一套清洗。
-    save_instance(workspace, instance_id="rong", label="主号", idx=0, platform="qq", account="1000000001")
-    platform, account = provisioning.platform_account_from(body)
+    save_instance(workspace, instance_id="rong", label="主号", idx=0, accounts={"qq": "1000000001"})
+    accounts = provisioning.accounts_from(body)
     with pytest.raises(provisioning.ProvisionError, match="已经归实例 主号 管了"):
         provisioning.plan_instance(
-            workspace, instance_id="koki", label="", platform=platform, account=account,
+            workspace, instance_id="koki", label="", accounts=accounts,
         )
 
 
 def test_plan_counts_the_instances_hanging_under_a_prefix_too(workspace: Path) -> None:
     # 新实例还没有自己的前缀，谁都不该被当成「那就是我」放过去。
-    save_instance(workspace, instance_id="koki", label="小号", idx=1, platform="qq", account="1000000002")
+    save_instance(workspace, instance_id="koki", label="小号", idx=1, accounts={"qq": "1000000002"})
     with pytest.raises(provisioning.ProvisionError, match="已经归实例 小号 管了"):
         provisioning.plan_instance(
-            workspace, instance_id="yu", label="", platform=_qq(), account="1000000002",
+            workspace, instance_id="yu", label="", accounts={"qq": "1000000002"},
         )
 
 
@@ -400,21 +415,21 @@ def test_plan_only_checks_the_platform_it_is_opening_on(
 ) -> None:
     # 别的平台上一个长得一样的号不是冲突，拦下来就没法在两个平台上用同一串数字开实例。
     monkeypatch.setattr(provisioning, "allocate_index", lambda *_a, **_k: 2)
-    save_instance(workspace, instance_id="rong", label="主号", idx=0, platform="qq", account="1000000001")
+    save_instance(workspace, instance_id="rong", label="主号", idx=0, accounts={"qq": "1000000001"})
     with _extra_platform("elsewhere") as other:
         plan = provisioning.plan_instance(
-            workspace, instance_id="koki", label="", platform=other, account="1000000001",
+            workspace, instance_id="koki", label="", accounts={other.id: "1000000001"},
         )
-    assert (plan.platform, plan.account) == ("elsewhere", "1000000001")
+    assert plan.accounts == {"elsewhere": "1000000001"}
 
 
 def test_plan_lets_through_an_account_nobody_holds(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(provisioning, "allocate_index", lambda *_a, **_k: 2)
-    save_instance(workspace, instance_id="rong", label="主号", idx=0, platform="qq", account="1000000001")
+    save_instance(workspace, instance_id="rong", label="主号", idx=0, accounts={"qq": "1000000001"})
     plan = provisioning.plan_instance(
-        workspace, instance_id="koki", label="", platform=_qq(), account="1000000002",
+        workspace, instance_id="koki", label="", accounts={"qq": "1000000002"},
     )
-    assert (plan.platform, plan.account) == ("qq", "1000000002")
+    assert plan.accounts == {"qq": "1000000002"}
 
 
 def test_plan_refuses_when_the_workspace_dir_is_already_there(workspace: Path) -> None:
@@ -434,19 +449,19 @@ def test_plan_refuses_when_the_disk_is_nearly_full(workspace: Path, monkeypatch:
 def test_a_plan_carries_the_prefix_ports_and_account(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(provisioning, "allocate_index", lambda *_a, **_k: 1)
     plan = provisioning.plan_instance(
-        workspace, instance_id="koki", label=" 小号 ", platform=_qq(), account=" 1000000002 ",
+        workspace, instance_id="koki", label=" 小号 ", accounts={"qq": " 1000000002 "},
     )
     assert plan.idx == 1 and plan.label == "小号"
     assert plan.prefix == "/i/koki"
     assert plan.ports == ports_for(1)
-    assert (plan.platform, plan.account) == ("qq", "1000000002")
+    assert plan.accounts == {"qq": "1000000002"}
     assert plan.workspace == provisioning.data_root(workspace) / "koki"
 
 
 def test_a_plan_without_a_platform_opens_a_qq_instance(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(provisioning, "allocate_index", lambda *_a, **_k: 1)
     plan = provisioning.plan_instance(workspace, instance_id="koki", label="")
-    assert (plan.platform, plan.account) == ("qq", "")
+    assert plan.accounts == {"qq": ""}
 
 
 def test_a_nameless_plan_is_labelled_with_its_own_name(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -458,7 +473,7 @@ def test_a_nameless_plan_is_labelled_with_its_own_name(workspace: Path, monkeypa
 def test_scaffold_links_code_dirs_and_writes_env(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(provisioning, "allocate_index", lambda *_a, **_k: 1)
     plan = provisioning.plan_instance(
-        workspace, instance_id="koki", label="小号", platform=_qq(), account="1000000002",
+        workspace, instance_id="koki", label="小号", accounts={"qq": "1000000002"},
     )
     provisioning.scaffold(plan, workspace)
 
@@ -469,7 +484,7 @@ def test_scaffold_links_code_dirs_and_writes_env(workspace: Path, monkeypatch: p
     assert "CLONOTH_URL_PREFIX=i/koki" in env
     rows = load_instances(workspace)
     assert [r["id"] for r in rows] == ["koki"]
-    assert (rows[0]["platform"], rows[0]["account"]) == ("qq", "1000000002")
+    assert rows[0]["accounts"] == {"qq": "1000000002"}
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows 不用 POSIX 权限位")
@@ -525,8 +540,30 @@ def test_the_env_declares_the_platform_the_instance_was_opened_on(
 ) -> None:
     monkeypatch.setattr(provisioning, "allocate_index", lambda *_a, **_k: 1)
     with _extra_platform("elsewhere") as other:
-        plan = provisioning.plan_instance(workspace, instance_id="koki", label="", platform=other)
+        plan = provisioning.plan_instance(workspace, instance_id="koki", label="", accounts={other.id: ""})
         assert "CLONOTH_PLATFORM=elsewhere" in provisioning._env_body(plan)
+
+
+def test_the_env_declares_every_channel_in_the_order_it_was_asked_for(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(provisioning, "allocate_index", lambda *_a, **_k: 1)
+    with _extra_platform("elsewhere") as other:
+        plan = provisioning.plan_instance(workspace, instance_id="koki", label="", accounts={other.id: "", "qq": ""})
+        lines = provisioning._env_body(plan).splitlines()
+
+    assert lines[1] == "CLONOTH_PLATFORM=elsewhere,qq"
+    # 另一个渠道没有要写的行，QQ 的端口照写。
+    assert "PORT=8090" in lines
+
+
+def test_a_plan_refuses_a_held_account_on_any_of_its_channels(workspace: Path) -> None:
+    with _extra_platform("elsewhere") as other:
+        save_instance(workspace, instance_id="rong", label="主号", idx=0, accounts={other.id: "1000000001", "qq": ""})
+        with pytest.raises(provisioning.ProvisionError, match="已经归实例 主号 管了"):
+            provisioning.plan_instance(
+                workspace, instance_id="koki", label="", accounts={"qq": "1000000002", other.id: "1000000001"},
+            )
 
 
 def test_the_qq_lines_carry_this_instance_ports(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -553,7 +590,7 @@ def test_the_root_instance_gets_no_prefix_line(workspace: Path, monkeypatch: pyt
 def test_a_platform_without_the_hook_writes_nothing(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(provisioning, "allocate_index", lambda *_a, **_k: 1)
     with _extra_platform("silent", instance_ports=(InstancePort("hush", 9300, 10),)) as silent:
-        plan = provisioning.plan_instance(workspace, instance_id="koki", label="", platform=silent)
+        plan = provisioning.plan_instance(workspace, instance_id="koki", label="", accounts={silent.id: ""})
         body = provisioning._env_body(plan)
     assert "9310" not in body
     assert "hush" not in body
@@ -566,7 +603,7 @@ def test_another_platform_lines_do_not_land_in_this_instance_env(
     monkeypatch.setattr(provisioning, "allocate_index", lambda *_a, **_k: 1)
     with _extra_platform("elsewhere") as other:
         body = provisioning._env_body(
-            provisioning.plan_instance(workspace, instance_id="koki", label="", platform=other),
+            provisioning.plan_instance(workspace, instance_id="koki", label="", accounts={other.id: ""}),
         )
     assert "ONEBOT_FORWARD_BRIDGE_PORT" not in body
     assert "NAPCAT_WEBUI_URL" not in body
@@ -593,7 +630,7 @@ def test_a_platform_only_sees_the_ports_it_declared(workspace: Path, monkeypatch
         instance_ports=(InstancePort("noisy", 9300, 10),),
         hooks={HOOK_INSTANCE_ENV: "noisy.provisioning"},
     ) as noisy:
-        plan = provisioning.plan_instance(workspace, instance_id="koki", label="", platform=noisy)
+        plan = provisioning.plan_instance(workspace, instance_id="koki", label="", accounts={noisy.id: ""})
         body = provisioning._env_body(plan)
 
     assert seen == [{"noisy": 9310}]
@@ -679,9 +716,9 @@ def test_cannot_remove_a_name_that_is_not_on_the_roster(workspace: Path) -> None
 
 
 def test_removable_instance_passes(workspace: Path) -> None:
-    save_instance(workspace, instance_id="koki", label="小号", idx=1, platform="qq", account="1000000002")
+    save_instance(workspace, instance_id="koki", label="小号", idx=1, accounts={"qq": "1000000002"})
     row = provisioning.guard_removable(workspace, "koki", current_prefix="")
-    assert row["id"] == "koki" and (row["platform"], row["account"]) == ("qq", "1000000002")
+    assert row["id"] == "koki" and row["accounts"] == {"qq": "1000000002"}
 
 
 @pytest.mark.parametrize("name", ["stickers", "Koki", "k", "../rong"])
@@ -842,11 +879,12 @@ def test_the_root_script_names_the_instance_when_it_edits_cloudflared() -> None:
         assert f'{action} --config "$CF_CONF" --instance "$INSTANCE"' in body
 
 
-def test_the_root_script_only_builds_the_platform_the_env_declares() -> None:
-    # root 侧只搭得起 QQ 那一套（NapCat 容器 + kazebot-qq@），别的平台装半套比不装更难查。
+def test_the_root_script_only_builds_the_channels_it_knows_how_to() -> None:
+    # 搭不起来的渠道装半套比不装更难查：认不得的先拦下。
     body = _script_code(SCRIPT)
     assert "CLONOTH_PLATFORM" in body
-    assert '[ "$platform" = qq ]' in body
+    assert "qq|feishu) ;;" in body
+    assert 'fail "实例声明接 $channel，root 侧还没有这个渠道的建实例流程"' in body
 
 
 def test_the_root_script_checks_the_prefixed_health_and_logs_the_admin_token() -> None:
@@ -863,10 +901,12 @@ def test_the_bootstrap_env_declares_the_platform() -> None:
     assert "CLONOTH_PLATFORM=qq" in BOOTSTRAP.read_text(encoding="utf-8")
 
 
-def test_the_command_line_entry_point_opens_a_qq_instance() -> None:
+def test_the_command_line_entry_point_hands_over_every_channel_it_was_given() -> None:
     code = _heredoc(NEW_INSTANCE, "PY", "plan_instance")
-    assert "platform=QQ_NAPCAT" in code
-    assert "accounts=" not in code
+    assert "for pair in sys.argv[4:]:" in code
+    assert "plan_instance(repo, instance_id=sys.argv[2], label=sys.argv[3], accounts=accounts)" in code
+    # 一个渠道都没点名时只接 QQ：只给实例名和 QQ 号的命令照样能用。
+    assert 'CHANNELS=("qq=$QQ"' in _script_code(NEW_INSTANCE)
 
 
 def test_the_command_line_entry_points_validate_the_same_way() -> None:
@@ -877,7 +917,7 @@ def test_the_command_line_entry_points_validate_the_same_way() -> None:
         assert '=~ ^[0-9]+$' in body
 
 
-@pytest.mark.parametrize("path", [NEW_INSTANCE, INSTALLER], ids=lambda p: p.name)
+@pytest.mark.parametrize("path", [NEW_INSTANCE, INSTALLER, ADD_CHANNEL], ids=lambda p: p.name)
 def test_the_command_line_entry_points_refuse_the_names_the_data_root_took(path: Path) -> None:
     # 叫 stickers 或 shared 的话工作区就是共享表情包库、共享配置组那个目录，建下去等于往里灌实例数据。
     lines = [l.strip() for l in _script_code(path).splitlines() if l.strip()]
@@ -944,8 +984,7 @@ def test_the_installer_registers_the_main_instance_through_the_shared_validators
     code = _heredoc(INSTALLER, "PY", "save_instance")
     assert "from supervisor.provisioning import normalize_account, validate_instance_id" in code
     assert "validate_instance_id(sys.argv[2])" in code
-    assert "normalize_account(" in code
-    assert "platform=QQ_NAPCAT.id" in code
+    assert "accounts={QQ_NAPCAT.id: normalize_account(QQ_NAPCAT, sys.argv[3])}" in code
 
 
 def _install_main(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -968,7 +1007,7 @@ def test_the_installer_puts_the_main_instance_on_the_roster_at_index_zero(tmp_pa
     rows = yaml.safe_load((tmp_path / "instances.yaml").read_text(encoding="utf-8"))["instances"]
     assert rows == [{
         "id": "rong", "label": "主实例 rong", "path": "", "idx": 0,
-        "platform": "qq", "account": "1000000001", "uin": "1000000001",
+        "accounts": {"qq": "1000000001"}, "uin": "1000000001",
     }]
 
 
@@ -976,7 +1015,7 @@ def test_the_installer_leaves_the_account_empty_when_no_number_was_given(tmp_pat
     done = _install_main(tmp_path, "rong", "")
     assert done.returncode == 0, done.stderr
     rows = yaml.safe_load((tmp_path / "instances.yaml").read_text(encoding="utf-8"))["instances"]
-    assert rows[0]["platform"] == "qq" and rows[0]["account"] == ""
+    assert rows[0]["accounts"] == {"qq": ""}
 
 
 @pytest.mark.parametrize("main,qq", [
@@ -1117,10 +1156,15 @@ def test_each_instance_watches_its_own_account_request() -> None:
 
 def test_the_account_trigger_follows_an_instance_through_its_life() -> None:
     script = _script_code(SCRIPT)
-    assert '"$UNITS"/napcat-account@.path "$UNITS"/napcat-account@.service /etc/systemd/system/' in script
     create, remove = script.split("do_remove() {", 1)
-    assert '"napcat-account@$INSTANCE.path"' in create.split("systemctl enable --now", 1)[1].split("\n\n", 1)[0]
-    assert '"napcat-account@$INSTANCE.path"' in remove.split("systemctl disable --now", 1)[1].split("\n\n", 1)[0]
+    # 接着 QQ 的实例才装、才启用这一对。
+    on_qq = create.split("plan_units() {", 1)[1].split("if has_channel qq; then", 1)[1].split("fi", 1)[0]
+    assert "napcat-account@.path napcat-account@.service" in on_qq
+    assert '"napcat-account@$INSTANCE.path"' in on_qq
+    assert 'systemctl enable --now "${STARTED[@]}"' in create
+    # 停的时候不看声明了什么，装过就停。
+    assert '"napcat-account@$INSTANCE.path"' in remove.split("stop_unit", 1)[0]
+    assert 'systemctl disable --now "$1"' in create.split("stop_unit() {", 1)[1].split("\n}", 1)[0]
 
 
 @pytest.mark.parametrize("script", [INSTALLER, BOOTSTRAP], ids=["install_provision.sh", "bootstrap.sh"])

@@ -4,26 +4,30 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
 
 import { AccountScope } from '../console/AccountScope';
-import { AccountWorkspaceSlot } from '../console/AccountWorkspace';
+import { AccountWorkspaceSlot } from './accountWorkspaceSlot';
 import { PlatformProvider } from '../console/platformContext';
-import { QQ_NAPCAT, type PlatformDescriptor } from '../platforms/registry';
+import { ACCOUNT_OPS_HOOK, QQ_NAPCAT, type PlatformDescriptor } from '../platforms/registry';
 import { useSettingsStore } from '../store/settingsStore';
 import type { ConsoleInstance } from '../api/supervisorClient';
+import { ADAPTER_DOWN, NO_CONFIG_FILE, NO_IDENTITY_LINKS } from './fixtures/accountReplies';
+import { expandAccountSections } from './fixtures/accountSections';
 
 const TELEGRAM: PlatformDescriptor = {
   id: 'telegram',
   displayName: 'Telegram',
   shortName: 'TG',
+  idShape: 'string',
   channels: [{ name: 'tg_group', kind: 'group', hashed: true }],
   hasConfig: true,
+  hooks: [ACCOUNT_OPS_HOOK],
   entrypoints: ['telegram_bot.py'],
   connectionPeer: 'Telegram Bot API',
   connectionHint: '检查 bot token 与出网代理',
 };
 
-const main: ConsoleInstance = { id: 'main', label: '主实例', path: '', current: true, idx: 0, platform: 'qq', account: '1000001' };
+const main: ConsoleInstance = { id: 'main', label: '主实例', path: '', current: true, idx: 0, accounts: { qq: '1000001' } };
 const other = (platform: string, account: string): ConsoleInstance => ({
-  id: 'xiaoyu', label: '第二实例', path: '/i/xiaoyu', current: false, idx: 1, platform, account,
+  id: 'xiaoyu', label: '第二实例', path: '/i/xiaoyu', current: false, idx: 1, accounts: { [platform]: account },
 });
 let instances: ConsoleInstance[] = [main];
 const scope = { current_scope: '90001', live_scope: '', bot_alive: false, preview: null, ambiguous_sources: [] };
@@ -44,6 +48,9 @@ function stubFetch() {
   const mock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.endsWith('/v1/instances')) return json({ current_prefix: '', instances });
+    if (url.endsWith('/identity/links')) return json(NO_IDENTITY_LINKS);
+    if (url.endsWith('/state')) return json(ADAPTER_DOWN);
+    if (url.endsWith('/raw')) return json(NO_CONFIG_FILE);
     if (url.includes('/account/scope')) return json(scope);
     if (url.includes('/account/qrcode')) return json({ qrcode: '', reachable: true });
     if (url.endsWith('/account/switch')) {
@@ -65,6 +72,7 @@ const callTo = (mock: FetchMock, url: string) => mock.mock.calls.find(([input]) 
 const inTelegram = (child: ReactNode) => render(<PlatformProvider platform={TELEGRAM}>{child}</PlatformProvider>);
 
 beforeEach(() => {
+  expandAccountSections('qq', 'telegram');
   accountState = online;
   instances = [main];
   useSettingsStore.setState({ adminToken: 'current-token', isAuthenticated: true });

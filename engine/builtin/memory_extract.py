@@ -18,6 +18,7 @@ from engine.memory_namespace import (
     namespace_conversation_key,
     task_memory_namespace,
 )
+from engine.memory_origin import TASK_ORIGIN_KEY, task_origin
 from engine.node import load_node
 
 
@@ -348,6 +349,8 @@ class MemoryExtractHandler:
             # 提取结果必须落在注入侧下一轮会读的目录：持久化子节点的会话键是 agent:...，
             # 按它派生出的目录没有任何一方会读。
             "memory_namespace": memory_namespace,
+            # 提取任务自己的会话键只点名目录，看不出这段对话发生在哪个渠道。
+            TASK_ORIGIN_KEY: task_origin(task_context),
         }
 
     def _schedule_memory_extract_idle_locked(
@@ -486,7 +489,10 @@ class MemoryExtractHandler:
                         "child_session_id": child_sid,
                         "_system_task": True,
                         "_memory_extract_intent_id": intent_id,
-                        "task_context": {"conversation_key": memory_conversation_key},
+                        "task_context": {
+                            "conversation_key": memory_conversation_key,
+                            TASK_ORIGIN_KEY: str(pending_extract.get(TASK_ORIGIN_KEY) or ""),
+                        },
                     },
                     continuation={},
                     source_inbound_seq=None,

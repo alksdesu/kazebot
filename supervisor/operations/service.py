@@ -28,7 +28,7 @@ from engine.memory_hit_cache import HitCacheUnreadable, read_hit_cache
 from engine.model import create_llm_http_client
 from platforms.descriptor import PlatformDescriptor
 from platforms.protection import secret_env_names
-from platforms.registry import all_platforms, current_platform, platform_config_path
+from platforms.registry import all_platforms, platform_config_path, running_platforms
 from supervisor.config_store import ConfigStore
 from supervisor.execution.service import EXECUTION_SETTINGS
 from supervisor.instances import url_prefix
@@ -204,8 +204,7 @@ class OperationsService:
         raise ValueError("当前渠道未声明可用的低额度输出上限，未发起诊断模型请求")
 
     def _platform_health(self) -> list[tuple[PlatformDescriptor, dict[str, Any]]]:
-        platform = current_platform()
-        return [(platform, platform_health(self.root, platform))]
+        return [(platform, platform_health(self.root, platform)) for platform in running_platforms()]
 
     def status(self) -> dict[str, Any]:
         manager = getattr(self.state, "feature_process_manager", None)
@@ -226,7 +225,7 @@ class OperationsService:
         name = platform.display_name
         adapter = f"{name} 适配进程"
         if not health["published"]:
-            # 一个实例只跑这一个平台，它从没公布过状态就是 bot 进程没起来或连不上 Supervisor。
+            # 这是实例声明要跑的渠道，它从没公布过状态就是 bot 进程没起来或连不上 Supervisor。
             add(adapter, "failed", "还没收到过它公布的状态", "检查 bot 进程是否在跑、连的是不是这个 Supervisor 的地址")
             return
         online = health["adapter_online"]

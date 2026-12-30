@@ -27,6 +27,7 @@ from clonoth_runtime import (
     task_max_running_seconds,
 )
 from providers import registry as provider_registry
+from providers.base import MEDIA_PART, image_part_url, media_kind, media_part_source
 from plugin_runtime import get_manager
 from toolbox.context import ToolContext
 from toolbox.registry import ToolRegistry
@@ -391,7 +392,7 @@ def _message_to_history_dict(msg: Message, *, current_task_id: str = "") -> dict
     # compact and safe against stale file:// attachment references.
     msg_task_id = str(msg.source_task_id or "")
     if isinstance(d["content"], list) and (not current_task_id or msg_task_id != current_task_id):
-        d["content"] = _strip_images_from_content(d["content"])
+        d["content"] = _strip_attachments_from_content(d["content"])
     _meta = dict(msg.meta) if msg.meta else {}
     _meta.update(message_id=msg.id, timestamp=msg.created_at, message_type=msg.message_type)
     # P6 Snip Compact: 将 source_task_id 透传到 _meta，供 snip_history 按 task 过滤
@@ -479,43 +480,35 @@ def _strip_trailing_pseudo_call(history: list[dict[str, Any]]) -> list[dict[str,
     return result[:-1]
 
 
-def _strip_images_from_content(content: list[dict[str, Any]]) -> str:
-    """Strip image_url parts from multimodal content, return plain text with references.
+_MEDIA_REF_LABELS = {"audio": "音频", "video": "视频"}
 
-    Historical images should not be re-sent every turn as base64 (expensive and redundant).
-    Current turn's images are passed separately via the attachments mechanism.
+
+def _attachment_ref(label: str, url: str) -> str:
+    # file:// 的留路径：之后的任务要重新打开这个附件，得知道它在哪。
+    return f"[{label}: {url[7:]}]" if url.startswith("file://") else f"[{label}: <inline>]"
+
+
+def _strip_attachments_from_content(content: list[dict[str, Any]]) -> str:
+    """Strip image, audio and video parts from multimodal content, return plain text with references.
+
+    Historical attachments should not be re-sent every turn as base64 (expensive and redundant).
+    Current turn's attachments are passed separately via the attachments mechanism.
     """
     text_parts: list[str] = []
-    image_refs: list[str] = []
+    refs: list[str] = []
     for part in content:
         if not isinstance(part, dict):
             continue
         if part.get("type") == "image_url":
-            url = ""
-            image_url = part.get("image_url")
-            if isinstance(image_url, dict):
-                url = str(image_url.get("url", ""))
-            elif isinstance(image_url, str):
-                url = image_url
-
-            # Why: the old generic marker hid the saved attachment path, so later
-            # tasks could not reopen historical images. How: keep file:// paths as
-            # lightweight text references while replacing non-file payloads with an
-            # inline marker. Purpose: avoid re-sending image bytes but preserve a
-            # read_file-compatible path when one exists.
-            if url.startswith("file://"):
-                image_refs.append(f"[图片: {url[7:]}]")
-            else:
-                image_refs.append("[图片: <inline>]")
+            refs.append(_attachment_ref("图片", image_part_url(part)))
+        elif part.get("type") == MEDIA_PART:
+            url, mime = media_part_source(part)
+            refs.append(_attachment_ref(_MEDIA_REF_LABELS.get(media_kind(mime), "附件"), url))
         elif part.get("type") == "text":
             t = str(part.get("text", "")).strip()
             if t:
                 text_parts.append(t)
-    text = "\n".join(text_parts)
-    if image_refs:
-        refs = "\n".join(image_refs)
-        text = f"{text}\n{refs}" if text else refs
-    return text
+    return "\n".join([*text_parts, *refs])
 
 
 async def _fetch_history(rctx: RunContext, limit: int = 40) -> list[dict[str, Any]]:
@@ -533,10 +526,10 @@ async def _fetch_history(rctx: RunContext, limit: int = 40) -> list[dict[str, An
                         continue
                     content = m.get("content", "")
                     if isinstance(content, list):
-                        # Strip image_url parts from historical messages to avoid
-                        # re-encoding large base64 images on every turn.
-                        # Current turn's images are passed separately via attachments.
-                        entry: dict[str, Any] = {"role": str(m.get("role")), "content": _strip_images_from_content(content)}
+                        # Strip image, audio and video parts from historical messages to avoid
+                        # re-encoding them as base64 on every turn.
+                        # Current turn's attachments are passed separately via attachments.
+                        entry: dict[str, Any] = {"role": str(m.get("role")), "content": _strip_attachments_from_content(content)}
                     else:
                         entry = {"role": str(m.get("role")), "content": str(content)}
                     # Preserve message_type for downstream keyword scan filtering
@@ -1430,6 +1423,7 @@ async def _run_node_task(
     await rctx.emit_event("node_started", {
         "task_id": task_id, "node_id": node.id,
         "node_name": node.name,
+        "model": str(getattr(provider, "model", "") or ""),
     })
 
     input_attachments = input_data.get("attachments") if isinstance(input_data.get("attachments"), list) else None

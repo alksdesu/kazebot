@@ -9,6 +9,7 @@ set -euo pipefail
 DATA_ROOT=/opt/kazebot-data
 REPO=/opt/kazebot
 UNITS=/usr/local/lib/kazebot/units
+UNIT_DIR=/etc/systemd/system
 PY=/usr/bin/python3
 CF_EDIT=/usr/local/lib/kazebot/cloudflared_ingress.py
 CF_CONF=/etc/cloudflared/config.yml
@@ -16,6 +17,8 @@ OWNER=kazebot
 MACHINE_ID=/etc/machine-id
 # 建容器时用的 MAC 记在这个标签上：docker inspect 只给得出当前 MAC，分不清是固定的还是这次启动随机的。
 MAC_LABEL=kazebot.napcat.mac
+# 飞书适配进程查完凭证要一两秒：supervisor 本来就在跑的实例上，刚起来就问会把正要退出的当成好的。
+FEISHU_SETTLE_SEC=5
 
 ACTION="${1:-}"
 INSTANCE="${2:-}"
@@ -78,6 +81,54 @@ if not any(l.startswith(f"{key}=") for l in out):
 with env.open("w", encoding="utf-8") as fh:
     fh.write("\n".join(out) + "\n")
 PY
+}
+
+# 实例声明接哪几个渠道：CLONOTH_PLATFORM 里逗号隔开，没写的是 QQ。
+# root 侧只会搭下面认得的这几个，别的先拦下，不装半套。
+read_channels() {
+  local channel
+  CHANNELS="$(sed -n 's/^CLONOTH_PLATFORM=//p' "$WS/.env" | head -1 | tr -d '\r' | tr -d '"')"
+  CHANNELS="${CHANNELS:-qq}"
+  [[ "$CHANNELS" =~ ^[a-z][a-z0-9_]*(,[a-z][a-z0-9_]*)*$ ]] \
+    || fail "$WS/.env 里 CLONOTH_PLATFORM 的值不合形状，写成 qq,feishu 这样，逗号前后不留空格"
+  for channel in ${CHANNELS//,/ }; do
+    case "$channel" in
+      qq|feishu) ;;
+      *) fail "实例声明接 $channel，root 侧还没有这个渠道的建实例流程" ;;
+    esac
+  done
+}
+
+has_channel() { [[ ",$CHANNELS," == *",$1,"* ]]; }
+
+# 这个实例要装哪些单元模板、起哪些单元：核心的那几个，加上每个渠道自己的。
+plan_units() {
+  TEMPLATES=(kazebot@.service kazebot-cleanup@.service kazebot-cleanup@.timer)
+  STARTED=("kazebot@$INSTANCE.service" "kazebot-cleanup@$INSTANCE.timer")
+  if has_channel qq; then
+    TEMPLATES+=(kazebot-qq@.service napcat-account@.path napcat-account@.service)
+    STARTED+=("kazebot-qq@$INSTANCE.service" "napcat-account@$INSTANCE.path")
+  fi
+  if has_channel feishu; then
+    TEMPLATES+=(kazebot-feishu@.service)
+    STARTED+=("kazebot-feishu@$INSTANCE.service")
+  fi
+}
+
+# 模板没装过的单元跳过：只接 QQ 的机器上没有飞书那一份，硬停只多出一行找不到单元的报错。
+stop_unit() {
+  local template="${1%@*}@.${1##*.}"
+  [ -f "$UNIT_DIR/$template" ] || return 0
+  systemctl disable --now "$1" 2>&1 | tee -a "$LOG" || true
+}
+
+feishu_adapter_stays_up() {
+  local waited=0
+  while systemctl is-active --quiet "kazebot-feishu@$INSTANCE.service"; do
+    [ "$waited" -ge "$FEISHU_SETTLE_SEC" ] && return 0
+    sleep 1; waited=$((waited + 1))
+  done
+  return 1
 }
 
 napcat_webui_port() {
@@ -147,39 +198,35 @@ napcat_up() { # napcat_up <mac> <WebUI 端口>
 
 # ---------- create ----------
 
-do_create() {
-  [ -d "$WS" ] || fail "工作区 $WS 不存在，应该由控制台先建好"
-  [ -f "$WS/.env" ] || fail "$WS/.env 不存在"
-
-  # 一个实例只跑一个平台。root 侧目前只会搭 QQ 这一套（NapCat 容器 + kazebot-qq@），别的平台先拦下，不装半套。
-  local platform
-  platform="$(sed -n 's/^CLONOTH_PLATFORM=//p' "$WS/.env" | head -1 | tr -d '\r' | tr -d '"')"
-  platform="${platform:-qq}"
-  [[ "$platform" =~ ^[a-z][a-z0-9_]*$ ]] || fail "$WS/.env 里 CLONOTH_PLATFORM 的值不合形状"
-  [ "$platform" = qq ] || fail "实例声明跑 $platform，root 侧还没有这个平台的建实例流程"
-
-  local sup_port bot_port napcat_port access_token image
-  sup_port="$(env_get CLONOTH_PORT '^[0-9]{4,5}$')"
-  bot_port="$(env_get PORT '^[0-9]{4,5}$')"
-  napcat_port="$(napcat_webui_port)"
-  access_token="$(env_get ONEBOT_ACCESS_TOKEN '^[0-9a-f]{16,64}$')"
-
-  say "实例 $INSTANCE：supervisor $sup_port / bot $bot_port / napcat $napcat_port"
-
-  # 版本跟在跑的容器走，避免新实例悄悄用上另一个 NapCat；一个都没在跑就用装机时定的那份。
+# 新容器用哪个镜像：版本跟在跑的容器走，避免新实例悄悄用上另一个 NapCat；一个都没在跑就用装机时定的那份。
+napcat_image() {
+  local image
   image="$(docker ps --filter 'name=^napcat' --format '{{.Image}}' 2>/dev/null | head -1 || true)"
   if [ -z "$image" ] && [ -f /usr/local/lib/kazebot/image.env ]; then
     image="$(sed -n 's/^NAPCAT_IMAGE=//p' /usr/local/lib/kazebot/image.env | head -1)"
   fi
   [ -n "$image" ] || fail "定不下 NapCat 镜像：没有在跑的 napcat 容器，也没有 /usr/local/lib/kazebot/image.env"
   docker image inspect "$image" >/dev/null 2>&1 || fail "本机没有镜像 $image，先用 deploy/napcat-image/build.sh 构建"
+  printf '%s\n' "$image"
+}
+
+# QQ 这一侧：NapCat 容器、反向 WS 的模板，再把容器生成的 WebUI token 回填进 .env。
+create_napcat() {
+  local bot_port napcat_port access_token
+  bot_port="$(env_get PORT '^[0-9]{4,5}$')"
+  napcat_port="$(napcat_webui_port)"
+  access_token="$(env_get ONEBOT_ACCESS_TOKEN '^[0-9a-f]{16,64}$')"
+
+  say "QQ：bot $bot_port / napcat $napcat_port"
 
   if docker inspect "napcat-$INSTANCE" >/dev/null 2>&1; then
     say "容器 napcat-$INSTANCE 已存在，跳过创建"
     [ -n "$(pinned_mac)" ] \
       || say "它建于固定 MAC 之前，每次启动 QQ 都当成新设备；登录正常时跑一次 $0 pin-mac $INSTANCE 固定下来"
   else
-    local device_name mac
+    # 镜像到要建容器时才定：已有容器的实例回来补别的渠道，不该因为定不下镜像卡在这里。
+    local image device_name mac
+    image="$(napcat_image)"
     device_name="$(napcat_hostname)"
     mac="$(napcat_mac)"
     say "拉起容器 napcat-$INSTANCE（$image，设备名 $device_name，MAC $mac）"
@@ -218,13 +265,29 @@ PY
     "$NC_HOME/config/webui.json")"
   env_set NAPCAT_WEBUI_TOKEN "$webui_token"
   say "WebUI token 已回填 .env"
+}
+
+do_create() {
+  [ -d "$WS" ] || fail "工作区 $WS 不存在，应该由控制台先建好"
+  [ -f "$WS/.env" ] || fail "$WS/.env 不存在"
+  read_channels
+
+  local sup_port waited unit
+  sup_port="$(env_get CLONOTH_PORT '^[0-9]{4,5}$')"
+  say "实例 $INSTANCE：接 ${CHANNELS//,/、}，supervisor $sup_port"
+
+  # 已有实例加渠道走的也是这条路：做完的步骤自己跳过，只补上缺的那一套。
+  if has_channel qq; then
+    create_napcat
+  fi
 
   say "装 systemd 单元"
+  plan_units
   [ -d "$UNITS" ] || fail "$UNITS 不存在，先跑 install_provision.sh"
-  [ -f "$UNITS/napcat-account@.path" ] || fail "$UNITS 里没有 napcat-account@.path，重跑一遍 install_provision.sh"
-  install -m 0644 -o root -g root "$UNITS"/kazebot@.service "$UNITS"/kazebot-qq@.service \
-    "$UNITS"/kazebot-cleanup@.service "$UNITS"/kazebot-cleanup@.timer \
-    "$UNITS"/napcat-account@.path "$UNITS"/napcat-account@.service /etc/systemd/system/
+  for unit in "${TEMPLATES[@]}"; do
+    [ -f "$UNITS/$unit" ] || fail "$UNITS 里没有 $unit，重跑一遍 install_provision.sh"
+    install -m 0644 -o root -g root "$UNITS/$unit" "$UNIT_DIR/"
+  done
   systemctl daemon-reload
 
   say "接入 cloudflared"
@@ -232,8 +295,7 @@ PY
 
   say "启动服务"
   chown -R "$OWNER:$OWNER" "$WS"
-  systemctl enable --now "kazebot@$INSTANCE" "kazebot-qq@$INSTANCE" "kazebot-cleanup@$INSTANCE.timer" \
-    "napcat-account@$INSTANCE.path"
+  systemctl enable --now "${STARTED[@]}"
 
   say "等 supervisor 应答 127.0.0.1:$sup_port/i/$INSTANCE …"
   waited=0
@@ -244,7 +306,18 @@ PY
 
   [ -s "$WS/data/.admin_token" ] || fail "Supervisor 已应答但没有生成 $WS/data/.admin_token"
   say "Supervisor admin token: $(cat "$WS/data/.admin_token")"
-  say "完成。去 /i/$INSTANCE/web/ 扫码登录这个实例要用的号。"
+  if has_channel qq; then
+    say "QQ：去 /i/$INSTANCE/web/ 扫码登录这个实例要用的号。"
+  fi
+  if has_channel feishu; then
+    # 凭证缺了或飞书不认，适配进程以 78 退出并停住，不会自己再起来。
+    if feishu_adapter_stays_up; then
+      say "飞书：适配进程已起来，长连接通没通看控制台的「账号与连接」。"
+    else
+      say "飞书：适配进程没起来，多半是应用凭证还没配。App ID 写进 $WS/.env 的 FEISHU_APP_ID，App Secret 写进 FEISHU_APP_SECRET，再 systemctl restart kazebot-feishu@$INSTANCE"
+    fi
+  fi
+  say "完成。"
   printf 'DONE ok\n' >>"$LOG"
 }
 
@@ -256,9 +329,13 @@ do_remove() {
   local stamp; stamp="$(date +%Y%m%d-%H%M%S)"
 
   # 每一步都能重跑：上次停在半路的话，控制台里那条还在，再点一次删除就接着做，做完的步骤自己跳过。
+  # 不看 .env 里声明了什么：它可能已经被改过，装过的单元都停一遍才不留孤儿进程。
   say "停服务"
-  systemctl disable --now "kazebot@$INSTANCE" "kazebot-qq@$INSTANCE" "kazebot-cleanup@$INSTANCE.timer" \
-    "napcat-account@$INSTANCE.path" 2>&1 | tee -a "$LOG" || true
+  local unit
+  for unit in "kazebot@$INSTANCE.service" "kazebot-qq@$INSTANCE.service" "kazebot-feishu@$INSTANCE.service" \
+    "kazebot-cleanup@$INSTANCE.timer" "napcat-account@$INSTANCE.path"; do
+    stop_unit "$unit"
+  done
 
   # 名字是 napcat- 加实例名，永远撞不上序号 0 的 napcat，也撞不上 gitea。
   if docker inspect "napcat-$INSTANCE" >/dev/null 2>&1; then

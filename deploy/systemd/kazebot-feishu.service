@@ -1,0 +1,33 @@
+[Unit]
+Description=Kazebot Feishu Adapter (long connection)
+After=network-online.target kazebot.service
+Wants=network-online.target
+# Supervisor 不在时飞书侧收到消息也交不出去，一起停
+BindsTo=kazebot.service
+
+[Service]
+Type=simple
+User=kazebot
+Group=kazebot
+WorkingDirectory=/opt/kazebot
+ExecStart=/opt/kazebot/.venv/bin/python feishu_bot.py
+Restart=always
+RestartSec=3
+# 78 是实例没声明接飞书，或者应用凭证没配、飞书不认，重启也起不来，停住等人
+RestartPreventExitStatus=78
+KillMode=mixed
+TimeoutStopSec=20
+
+ProtectSystem=strict
+ReadWritePaths=/opt/kazebot
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+
+[Install]
+WantedBy=multi-user.target

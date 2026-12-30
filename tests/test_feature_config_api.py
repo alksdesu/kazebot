@@ -235,6 +235,13 @@ class TestState:
         monkeypatch.setenv(PLATFORM_ENV, elsewhere.id)
         assert [entry["id"] for entry in _state(call)["platforms"]] == [elsewhere.id]
 
+    def test_every_channel_this_instance_runs_is_listed_in_the_declared_order(
+        self, call: Any, elsewhere: Any, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PLATFORM_ENV, f"{elsewhere.id},qq")
+
+        assert [entry["id"] for entry in _state(call)["platforms"]] == [elsewhere.id, "qq"]
+
     def test_another_platform_left_behind_state_does_not_hold_it_back(
         self, call: Any, tmp_path: Path, elsewhere: Any, monkeypatch: pytest.MonkeyPatch,
     ) -> None:

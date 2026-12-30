@@ -34,6 +34,7 @@ log = logging.getLogger(__name__)
 DEFAULT_BRIDGE_EXCLUDE_PATTERNS: tuple[str, ...] = (
     "stream_delta",
     "tool_call_delta",
+    "reply_stream",
     "tool_call_start",
     "tool_call_end",
     "stream_text_final",

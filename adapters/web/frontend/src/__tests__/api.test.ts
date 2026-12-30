@@ -419,28 +419,38 @@ describe('Instance provisioning client', () => {
     vi.unstubAllGlobals();
   });
 
-  it('names the new instance by id and carries the one platform it runs', async () => {
+  it('names the new instance by id and carries the channels it runs', async () => {
     const plan = {
       id: 'xiaoyu', label: '小鱼', idx: 2, prefix: '/i/xiaoyu',
-      ports: { napcat: 6103 }, workspace: '/srv/xiaoyu', platform: 'qq', account: '1000000002',
+      ports: { napcat: 6103 }, workspace: '/srv/xiaoyu', accounts: { qq: '1000000002' },
     };
     const fetchMock = stubFetch(plan);
 
-    await expect(createInstance('secret-token', 'xiaoyu', '小鱼', 'qq', '1000000002')).resolves.toEqual(plan);
+    await expect(createInstance('secret-token', 'xiaoyu', '小鱼', { qq: '1000000002' })).resolves.toEqual(plan);
     expect(fetchMock).toHaveBeenCalledWith('/v1/instances', {
       method: 'POST',
       headers: { Authorization: 'Bearer secret-token', 'Content-Type': 'application/json' },
-      body: '{"id":"xiaoyu","label":"小鱼","platform":"qq","account":"1000000002"}',
+      body: '{"id":"xiaoyu","label":"小鱼","accounts":{"qq":"1000000002"}}',
     });
   });
 
   it('sends an empty account when the new instance claims no account yet', async () => {
     const fetchMock = stubFetch(instancePlanReply('xiaoyu'));
 
-    await createInstance('secret-token', 'xiaoyu', '', 'qq', '');
+    await createInstance('secret-token', 'xiaoyu', '', { qq: '' });
 
     expect(fetchMock.mock.calls.map(([, init]) => init?.body)).toEqual([
-      '{"id":"xiaoyu","label":"","platform":"qq","account":""}',
+      '{"id":"xiaoyu","label":"","accounts":{"qq":""}}',
+    ]);
+  });
+
+  it('sends every channel of the new instance in the order given', async () => {
+    const plan = { ...instancePlanReply('xiaoyu'), accounts: { feishu: 'cli_a1', qq: '' } };
+    const fetchMock = stubFetch(plan);
+
+    await expect(createInstance('secret-token', 'xiaoyu', '', { feishu: 'cli_a1', qq: '' })).resolves.toEqual(plan);
+    expect(fetchMock.mock.calls.map(([, init]) => init?.body)).toEqual([
+      '{"id":"xiaoyu","label":"","accounts":{"feishu":"cli_a1","qq":""}}',
     ]);
   });
 
@@ -459,13 +469,17 @@ describe('Instance provisioning client', () => {
   // 回执读不懂时工作区已经建好、交给 root 侧了：报成没建成，人会拿同一个名字再建一次。
   it('treats a creation whose receipt it cannot read as started', async () => {
     stubFetch({ ...instancePlanReply('xiaoyu'), ports: undefined });
-    const failure = await createInstance('secret-token', 'xiaoyu', '', 'qq', '').catch((error: unknown) => error);
+    const failure = await createInstance('secret-token', 'xiaoyu', '', { qq: '' }).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(ReceiptUnreadable);
     expect(failure).toMatchObject({ message: '实例 xiaoyu 已经开始建，可回执格式不对：缺 ports' });
 
     stubFetch({ ...instancePlanReply('xiaoyu'), ports: { napcat: '6103' } });
-    await expect(createInstance('secret-token', 'xiaoyu', '', 'qq', ''))
+    await expect(createInstance('secret-token', 'xiaoyu', '', { qq: '' }))
       .rejects.toThrow('实例 xiaoyu 已经开始建，可回执格式不对：ports 不是 JSON 对象，或有一项不是数字');
+
+    stubFetch({ ...instancePlanReply('xiaoyu'), accounts: undefined });
+    await expect(createInstance('secret-token', 'xiaoyu', '', { qq: '' }))
+      .rejects.toThrow('实例 xiaoyu 已经开始建，可回执格式不对：缺 accounts');
   });
 
   it('reads a finished progress without the fields only a running one carries', async () => {
@@ -503,33 +517,33 @@ describe('Platform catalog client', () => {
     vi.unstubAllGlobals();
   });
 
-  it('keeps the whole catalog and says which one this instance runs', async () => {
-    stubFetch({ platforms: [qq], current: 'qq' });
+  it('keeps the whole catalog and says which ones this instance runs', async () => {
+    stubFetch({ platforms: [qq], running: ['qq'] });
 
-    await expect(getPlatforms('secret-token')).resolves.toEqual({ platforms: [qq], current: 'qq' });
+    await expect(getPlatforms('secret-token')).resolves.toEqual({ platforms: [qq], running: ['qq'] });
   });
 
-  it('an older backend that names no current platform reads as null', async () => {
+  it('several running channels come back in the order the backend declared', async () => {
+    stubFetch({ platforms: [qq], running: ['feishu', 'qq'] });
+
+    expect((await getPlatforms('secret-token')).running).toEqual(['feishu', 'qq']);
+  });
+
+  it('a backend that does not say which ones run reads as null', async () => {
     stubFetch({ platforms: [qq] });
 
-    await expect(getPlatforms('secret-token')).resolves.toEqual({ platforms: [qq], current: null });
+    await expect(getPlatforms('secret-token')).resolves.toEqual({ platforms: [qq], running: null });
   });
 
-  it('a current of null reads as no platform named', async () => {
-    stubFetch({ platforms: [qq], current: null });
+  it.each([['qq'], [123], [null], [['qq', 7]]])('a running that is not a list of platform ids is refused (%j)', async running => {
+    stubFetch({ platforms: [qq], running });
 
-    expect((await getPlatforms('secret-token')).current).toBeNull();
-  });
-
-  it.each([[''], [123]])('a current that is not a platform id is refused (%j)', async current => {
-    stubFetch({ platforms: [qq], current });
-
-    await expect(getPlatforms('secret-token')).rejects.toThrow('平台清单格式不对：current 不是非空字符串，也不是 null');
+    await expect(getPlatforms('secret-token')).rejects.toThrow('平台清单格式不对：running 不是字符串数组');
   });
 
   // 读成空清单的话，侧栏会悄悄退回内置的那几个平台，没人知道清单其实没读懂。
   it('a body without a platform list is refused, not read as an empty catalog', async () => {
-    stubFetch({ current: 'qq' });
+    stubFetch({ running: ['qq'] });
 
     await expect(getPlatforms('secret-token')).rejects.toThrow('平台清单格式不对：缺 platforms');
   });
@@ -575,8 +589,8 @@ describe('Upstream model list client', () => {
 });
 
 describe('Instance list client', () => {
-  const root = { id: 'main', label: '主实例', path: '', current: true, idx: 0, platform: 'qq', account: '1000001' };
-  const other = { id: 'xiaoyu', label: '小鱼', path: '/i/xiaoyu', current: false, idx: 1, platform: 'qq', account: '' };
+  const root = { id: 'main', label: '主实例', path: '', current: true, idx: 0, accounts: { qq: '1000001' } };
+  const other = { id: 'xiaoyu', label: '小鱼', path: '/i/xiaoyu', current: false, idx: 1, accounts: { qq: '' } };
 
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -596,11 +610,20 @@ describe('Instance list client', () => {
     await expect(getInstances('secret-token')).resolves.toEqual([root, building]);
   });
 
-  it('a row from an older roster without index, platform and account still reads', async () => {
+  it('a row from an older backend without index and channels reads as running none it can name', async () => {
     const legacy = { id: 'main', label: '主实例', path: '', current: true };
     stubFetch({ instances: [legacy] });
 
-    await expect(getInstances('secret-token')).resolves.toEqual([legacy]);
+    await expect(getInstances('secret-token')).resolves.toEqual([{ ...legacy, accounts: {} }]);
+  });
+
+  it('a row that runs several channels keeps every one of them in order', async () => {
+    const both = { ...other, accounts: { feishu: 'cli_a1', qq: '' } };
+    stubFetch({ instances: [root, both] });
+
+    const rows = await getInstances('secret-token');
+    expect(rows).toEqual([root, both]);
+    expect(Object.entries(rows[1].accounts)).toEqual([['feishu', 'cli_a1'], ['qq', '']]);
   });
 
   // 读成空清单就是「单实例」：别的实例登着的号不再被拦，同一个号会在两边同时登录。
@@ -611,6 +634,8 @@ describe('Instance list client', () => {
     [{ instances: [{ ...root, current: 'yes' }] }, 'instances[0].current 不是 true 或 false'],
     [{ instances: [root, { ...other, path: undefined }] }, '缺 instances[1].path'],
     [{ instances: [{ ...other, idx: '1' }] }, 'instances[0].idx 不是数字'],
+    [{ instances: [{ ...other, accounts: ['qq'] }] }, 'instances[0].accounts 不是 JSON 对象，或有一项不是字符串'],
+    [{ instances: [{ ...other, accounts: { qq: 1000001 } }] }, 'instances[0].accounts 不是 JSON 对象，或有一项不是字符串'],
     [{ instances: [{ ...other, provisioning: 'running' }] }, 'instances[0].provisioning 不是 JSON 对象'],
     [{ instances: [{ ...other, provisioning: { ...instanceProgressReply('xiaoyu'), lines: 'x' } }] }, 'instances[0].provisioning.lines 不是字符串数组'],
   ])('a reply that does not match its shape is refused (%j)', async (body, problem) => {

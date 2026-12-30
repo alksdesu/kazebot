@@ -477,7 +477,7 @@ def test_build_tool_context_carries_the_node_level_extras(tmp_path: Path) -> Non
     ctx = build_tool_context(ls)
 
     assert TOOL_CONTEXT_EXTRA_ATTRS == (
-        "_node_id", "_node_extra", "_memory_subjects",
+        "_node_id", "_node_extra", "_memory_subjects", "_memory_origin",
         "_route_conversation_key", "_parent_conversation_key",
         "_context_archive_session_id",
     )
@@ -490,6 +490,17 @@ def test_build_tool_context_carries_the_node_level_extras(tmp_path: Path) -> Non
     assert ctx._context_archive_session_id == "session-1"
 
 
+def test_build_tool_context_names_the_channel_memories_are_recorded_in(tmp_path: Path) -> None:
+    # 子节点跑在 agent:... 会话里，记下的记忆出自发起它的那个会话所在的渠道。
+    direct = _loop_state(tmp_path, task_context={"conversation_key": "qq_group:456"})
+    dispatched = _loop_state(tmp_path, task_context={
+        "conversation_key": "agent:coder:qq_private:123", "route_conversation_key": "qq_private:123",
+    })
+
+    assert build_tool_context(direct)._memory_origin == "qq_group"
+    assert build_tool_context(dispatched)._memory_origin == "qq_private"
+
+
 def test_build_tool_context_defaults_an_empty_task_context(tmp_path: Path) -> None:
     ls = _loop_state(tmp_path, task_context={})
 
@@ -499,6 +510,7 @@ def test_build_tool_context_defaults_an_empty_task_context(tmp_path: Path) -> No
     assert ctx.platform_auth == {}
     assert ctx.tool_call_id == ""
     assert ctx._memory_subjects == []
+    assert ctx._memory_origin == ""
     assert ctx._route_conversation_key == ""
 
 

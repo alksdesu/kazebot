@@ -18,8 +18,8 @@ from tools._wire import WIRE_GEMINI, gemini_version_path, headers as wire_header
 
 from .assembly import ToolCallAssembler, conclude, int_field, parse_tool_arguments, usage_dict
 from .base import (
-    BaseProvider, ProviderResponse, content_parts, content_text, image_part_url, provider_metadata,
-    split_data_url, tool_call_fields,
+    MEDIA_PART, BaseProvider, ProviderResponse, content_parts, content_text, image_part_url, media_part_source,
+    provider_metadata, split_data_url, tool_call_fields,
 )
 from .degrade import DegradeRule, degrade, set_option
 from .failures import exception_failure, failed, read_error, upstream_failure
@@ -148,6 +148,7 @@ class GeminiProvider(BaseProvider):
     provider_name = "gemini"
     official_hosts = ("generativelanguage.googleapis.com", "aiplatform.googleapis.com")
     default_base_url = "https://generativelanguage.googleapis.com"
+    accepts_media = True
 
     @classmethod
     def catalog_request(cls, *, base_url: str, api_key: str):
@@ -616,7 +617,7 @@ def _extract_text(msg: dict[str, Any]) -> str | None:
 
 
 def _user_parts(msg: dict[str, Any]) -> list[dict[str, Any]]:
-    """Build Gemini 'parts' array for a user message (text + image_url with base64 data URIs)."""
+    """Build Gemini 'parts' array for a user message (text, plus images, audio and video as base64 data URIs)."""
     parts: list[dict[str, Any]] = []
     for item in content_parts(msg.get("content")):
         if item.get("type") == "text":
@@ -632,6 +633,12 @@ def _user_parts(msg: dict[str, Any]) -> list[dict[str, Any]]:
                 parts.append({"text": f"[Image: {url}]"})
             else:
                 parts.append({"text": "[image could not be converted]"})
+        elif item.get("type") == MEDIA_PART:
+            parsed = split_data_url(media_part_source(item)[0])
+            if parsed:
+                parts.append({"inlineData": {"mimeType": parsed[0], "data": parsed[1]}})
+            else:
+                parts.append({"text": "[media could not be converted]"})
     return parts or [{"text": ""}]
 
 

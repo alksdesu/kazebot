@@ -19,10 +19,10 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from adapters.onebot import attachment_policy  # noqa: E402
+from adapters._shared import attachment_policy  # noqa: E402
 from engine.conversation_store import ConversationStore, Message, MessageType  # noqa: E402
 from engine.inference.ai_step import _shadow_write  # noqa: E402
-from engine.runner import _message_to_history_dict, _strip_images_from_content  # noqa: E402
+from engine.runner import _message_to_history_dict, _strip_attachments_from_content  # noqa: E402
 from engine.builtin.finish_guard import (  # noqa: E402
     FinishGuardHandler,
     _has_unresolved_vision_failure,
@@ -64,7 +64,7 @@ def test_message_to_history_dict_keeps_current_task_images_and_strips_others() -
     assert default_call["content"] == "please inspect this image\n[图片: data/attachments/example.png]"
 
 
-def test_strip_images_from_content_keeps_file_paths_and_marks_inline_images() -> None:
+def test_strip_attachments_from_content_keeps_file_paths_and_marks_inline_images() -> None:
     """Historical image stripping records file paths and inline image markers."""
     content = [
         {"type": "text", "text": "first"},
@@ -78,7 +78,7 @@ def test_strip_images_from_content_keeps_file_paths_and_marks_inline_images() ->
     # location of file-backed attachments. How: cover dict and string image_url
     # shapes plus an inline data URL fallback. Purpose: future model turns can use
     # read_file for saved attachments and still avoid leaking inline payloads.
-    assert _strip_images_from_content(content) == (
+    assert _strip_attachments_from_content(content) == (
         "first\nsecond\n"
         "[图片: data/attachments/a.png]\n"
         "[图片: data/attachments/b.png]\n"

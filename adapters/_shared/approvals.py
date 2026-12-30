@@ -1,6 +1,6 @@
 """审批从挂起到定案的流转：待决、已决、卡片锚点，以及管理员回复里的决策词、授权时长和收回命令。
 
-卡片怎么渲染和发送、平台消息 ID 怎么归一化由适配器给；回执怎么措辞也由适配器按查询结果决定。
+卡片怎么渲染和发送、平台消息 ID 怎么归一化由适配器给；回执的说法在 approval_receipts。
 """
 from __future__ import annotations
 
@@ -12,11 +12,32 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Callable
 
+from clonoth_sdk.types import APPROVAL_ALLOWED, APPROVAL_DENIED
 from platforms.ids import normalize_id
 
 DECISION_ALLOW = "allow"
 DECISION_DENY = "deny"
 DECISION_EXPIRED = "expired"
+
+# 没人定案、由系统按拒绝收掉的审批（等待超时、任务先结束了）附言里的固定说法；结构化字段里没有这一项。
+_AUTO_DENIED_COMMENT_MARK = "auto-denied"
+# 等审批超时收掉时附言里的说法，和任务结束后被收掉的区分开。
+_TIMED_OUT_COMMENT_MARK = "timed out"
+
+
+def book_decision(status: str, comment: str = "") -> str:
+    """supervisor 的审批状态折成审批簿的定案。系统自动拒绝的记成失效：那不是谁批的，是没人批。"""
+    if status == APPROVAL_ALLOWED:
+        return DECISION_ALLOW
+    if status == APPROVAL_DENIED and _AUTO_DENIED_COMMENT_MARK not in str(comment or "").lower():
+        return DECISION_DENY
+    return DECISION_EXPIRED
+
+
+def timed_out(status: str, comment: str = "") -> bool:
+    """这次失效是不是因为等审批超时；任务先结束、被取消而收掉的不算。"""
+    text = str(comment or "").lower()
+    return status == APPROVAL_DENIED and _AUTO_DENIED_COMMENT_MARK in text and _TIMED_OUT_COMMENT_MARK in text
 
 # 只收专门表达审批决定的词：ok / yes / no 这类随口应答会让管理员一句闲聊被当成批复。
 ALLOW_VERBS = frozenset({

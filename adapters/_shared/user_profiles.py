@@ -4,7 +4,8 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from typing import Any, Mapping
+from types import MappingProxyType
+from typing import Any, Callable, Mapping
 
 import config_layout
 
@@ -44,6 +45,38 @@ class ProfileFile:
 
     def changed(self) -> bool:
         return self._current_stamp() != self._stamp
+
+
+_NO_PROFILE: Mapping[str, str] = MappingProxyType({})
+
+
+class ProfileBook:
+    """按人资料的现行版本：文件改过就整份换新，位置变了就换一个文件来盯。"""
+
+    def __init__(self, path: Callable[[], Path | None]) -> None:
+        self._path = path
+        self._source = ProfileFile(None)
+        self._profiles: dict[str, dict[str, str]] = {}
+
+    def __len__(self) -> int:
+        return len(self._profiles)
+
+    def reload_if_changed(self) -> bool:
+        """改过就重读。返回有没有换。读坏了的文件当作一份空的，上一版不留着。"""
+        path = self._path()
+        if path != self._source.path:
+            self._source = ProfileFile(path)
+        elif not self._source.changed():
+            return False
+        self._profiles = self._source.load()
+        return True
+
+    def of(self, identity: Any) -> Mapping[str, str]:
+        """这个人的资料；没写过给空的。identity 是平台上的号，匿名的人给空串。"""
+        return self._profiles.get(str(identity or "").strip(), _NO_PROFILE)
+
+    def display_name(self, identity: Any) -> str:
+        return self.of(identity).get("display_name", "")
 
 
 def load_profiles(path: Path | None) -> dict[str, dict[str, str]]:

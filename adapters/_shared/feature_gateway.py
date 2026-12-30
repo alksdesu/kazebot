@@ -26,6 +26,17 @@ from adapters._shared.trigger_policy import EXPLICIT_SIGNALS
 logger = logging.getLogger(__name__)
 
 
+def command_help(lines: Iterable[str]) -> str:
+    """总命令表：各平台列自己就地处理的命令，功能入口是各平台共用的。"""
+    listed = list(lines)
+    if not listed:
+        return "你当前没有可用命令。"
+    return (
+        "【可用命令】\n" + "\n".join(listed)
+        + "\n\n功能入口：/群协作帮助、/任务、/提醒列表、/资料。\n命令都要以 / 开头，不带斜杠的话我会当成普通聊天。"
+    )
+
+
 class QuietDeliveryDeferred(SendError):
     def __init__(self, until: float):
         super().__init__("本群暂时安静，投递等待恢复", retryable=True, definitely_not_sent=True)
@@ -432,6 +443,16 @@ class FeatureGateway:
             })
         except Exception:
             logger.warning("response decision logging failed", exc_info=True)
+
+    async def member_joined(self, bot, target, *, member_id: str, display_name: str, joined_at: float) -> None:
+        """有人进了这个群：报给功能服务，开了欢迎语的群由它排一条，随轮询发出去。"""
+        if not self.available:
+            return
+        actor = self.target_actor(bot, target)
+        await self.host.client.request_feature("POST", "/v1/community/notices", actor=actor, body={
+            "notice_type": "group_increase", "member_id": member_id,
+            "timestamp": joined_at, "display_name": display_name,
+        })
 
     async def poll(self):
         while True:

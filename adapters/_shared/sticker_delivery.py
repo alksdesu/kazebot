@@ -9,7 +9,7 @@ import contextlib
 import hashlib
 import logging
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Callable, Mapping, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Optional
 
 from adapters._shared.outbound import ResolvedSticker
 from adapters._shared.send_guard import SendContractError, TwoPhaseIdempotencyStore
@@ -19,6 +19,7 @@ from stickers.store import Sticker, StickerStore
 logger = logging.getLogger(__name__)
 
 _RECEIPT_BATCH = 100
+RECEIPT_RETRY_SEC = 10.0
 
 
 @dataclass(frozen=True)
@@ -84,6 +85,13 @@ class StickerDelivery:
         except Exception:
             logger.warning("表情包发送回执记账失败，稍后重试", exc_info=True)
             return False
+
+
+async def settle_forever(settle: Callable[[], Awaitable[bool]], *, interval: float = RECEIPT_RETRY_SEC) -> None:
+    """回执没记完就一张图都不挑：没人发表情包的时候，积压也得有人接着记。"""
+    while True:
+        await settle()
+        await asyncio.sleep(interval)
 
 
 class ConversationLocks:

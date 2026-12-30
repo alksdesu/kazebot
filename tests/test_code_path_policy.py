@@ -14,6 +14,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from platforms.builtin import BUILTIN_PLATFORMS  # noqa: E402
 from supervisor.policy import PolicyEngine, _CODE_PATH_WRITE_FLOOR, _default_policy_dict  # noqa: E402
 from supervisor.types import SafetyLevel  # noqa: E402
 
@@ -33,6 +34,8 @@ _CODE_SAMPLES = [
     "__pycache__/config_layout.cpython-311.pyc",
     "engine/__pycache__/runner.cpython-311.pyc",
 ]
+
+_ENTRYPOINTS = [path for platform in BUILTIN_PLATFORMS for path in platform.entrypoints]
 
 _ALL_AUTO = "\n".join([
     "version: 1",
@@ -110,9 +113,22 @@ class TestTheFallbackForExistingDeployments:
         # notes/** 是管理员自己的规则，兜底不覆盖它
         assert _engine(tmp_path, _PARTIAL).evaluate_write_file(path="notes/x").safety_level == SafetyLevel.approval_required
 
+    @pytest.mark.parametrize("path", _ENTRYPOINTS)
+    def test_an_entry_script_registered_after_the_policy_was_written_is_covered(self, tmp_path: Path, path: str) -> None:
+        # policy.yaml 只在不存在时落盘，后来才登记的平台，它的入口在存量文件里没有规则
+        decision = _engine(tmp_path, _PARTIAL).evaluate_write_file(path=path)
+        assert decision.safety_level == SafetyLevel.approval_required, path
+        assert decision.sensitive, path
+
+    def test_an_admin_rule_for_an_entry_script_still_wins(self, tmp_path: Path) -> None:
+        allowed = "    - {pattern: feishu_bot.py, decision: auto, reason: admin allows}\n"
+        engine = _engine(tmp_path, _PARTIAL.replace("execute_command:", f"{allowed}execute_command:"))
+        assert engine.evaluate_write_file(path="feishu_bot.py").safety_level == SafetyLevel.auto
+        assert engine.evaluate_write_file(path="bot.py").safety_level == SafetyLevel.approval_required
+
 
 class TestTheAllAutoEscapeHatch:
-    @pytest.mark.parametrize("path", _CODE_SAMPLES)
+    @pytest.mark.parametrize("path", [*_CODE_SAMPLES, *_ENTRYPOINTS])
     def test_the_fallback_is_off_when_the_class_is_all_auto(self, tmp_path: Path, path: str) -> None:
         # 控制台一键全自动产出的形态：write_file 全放行，代码路径兜底整层不生效
         assert _engine(tmp_path, _ALL_AUTO).evaluate_write_file(path=path).safety_level == SafetyLevel.auto

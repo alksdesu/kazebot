@@ -24,6 +24,14 @@ from _onebot_harness import load_runtime, adapter_source  # noqa: E402
 
 
 _HINT_MARK = "不得从聊天历史猜测图片内容"
+_SHARED_POLICY = _ROOT / "adapters" / "_shared" / "attachment_policy.py"
+
+
+def _hint_literals(module: ast.Module) -> int:
+    return sum(
+        1 for node in ast.walk(module)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and _HINT_MARK in node.value
+    )
 
 
 @pytest.fixture()
@@ -104,13 +112,10 @@ class TestOnlyOneImplementation:
     def _module(self) -> ast.Module:
         return ast.parse(adapter_source())
 
-    def test_the_hint_text_appears_exactly_once_in_the_module(self) -> None:
-        literals = [
-            node for node in ast.walk(self._module())
-            if isinstance(node, ast.Constant) and isinstance(node.value, str) and _HINT_MARK in node.value
-        ]
-
-        assert len(literals) == 1
+    def test_the_hint_text_is_written_once_and_not_in_the_adapter(self) -> None:
+        # 文案住在各平台共用的附件策略里；适配器里再写一份，改一处就会漏一处。
+        assert _hint_literals(ast.parse(_SHARED_POLICY.read_text(encoding="utf-8"))) == 1
+        assert _hint_literals(self._module()) == 0
 
     def test_group_and_private_share_one_implementation(self) -> None:
         module = self._module()

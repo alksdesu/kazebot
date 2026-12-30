@@ -1,4 +1,4 @@
-"""仓库自带节点的分工：工程活归编程助手，并进去的节点的旧 id 落到它身上；入口列表只列 QQ 入口、网页入口和编程助手。"""
+"""仓库自带节点的分工：工程活归编程助手，并进去的节点的旧 id 落到它身上；入口列表只列各渠道的入口、网页入口和编程助手。"""
 from __future__ import annotations
 
 import sys
@@ -19,7 +19,9 @@ from engine.runner import _discover_switchable_nodes  # noqa: E402
 from shell.tui.services.node_scanner import find_root_nodes, scan_nodes  # noqa: E402
 
 _CODER = "bootstrap.coder"
-_ENTRIES = ("qq.orchestrator", "bootstrap.shell_orchestrator")
+_SHELL = "bootstrap.shell_orchestrator"
+_CHAT_ENTRIES = ("qq.orchestrator", "feishu.orchestrator")
+_ENTRIES = (*_CHAT_ENTRIES, _SHELL)
 # web_search 自己会退到这三个搜索后端；生图要走绘图节点的规划模型和收尾检查
 _DIRECT_ONLY_VIA_OTHERS = frozenset({
     "native_search", "exa_search", "x_search",
@@ -55,11 +57,10 @@ class TestEntries:
         assert _entry(tmp_path, node_id).delegate_targets == [_CODER, "draw.novelai_planner", "draw.image_gen"]
         assert _CODER in assembled_prompt(node_id)
 
-    def test_only_the_web_and_terminal_entry_may_merge_the_coders_worktree(self, tmp_path: Path) -> None:
-        qq, shell = (_entry(tmp_path, node_id) for node_id in _ENTRIES)
-
-        assert "merge_worktree" in qq.tool_access.deny
-        assert "merge_worktree" not in shell.tool_access.deny
+    @pytest.mark.parametrize("node_id", _CHAT_ENTRIES)
+    def test_only_the_web_and_terminal_entry_may_merge_the_coders_worktree(self, tmp_path: Path, node_id: str) -> None:
+        assert "merge_worktree" in _entry(tmp_path, node_id).tool_access.deny
+        assert "merge_worktree" not in _entry(tmp_path, _SHELL).tool_access.deny
 
     @pytest.mark.parametrize("node_id", _ENTRIES)
     def test_entries_search_and_draw_through_one_way_each(self, tmp_path: Path, node_id: str) -> None:
@@ -68,10 +69,12 @@ class TestEntries:
         assert allow.isdisjoint(_DIRECT_ONLY_VIA_OTHERS)
         assert "web_search" in allow
 
-    def test_the_two_entries_grant_the_same_tools_except_forwarding(self, tmp_path: Path) -> None:
-        qq, shell = (set(_entry(tmp_path, node_id).tool_access.allow) for node_id in _ENTRIES)
+    def test_the_entries_grant_the_same_tools_except_forwarding(self, tmp_path: Path) -> None:
+        qq, feishu, shell = (set(_entry(tmp_path, node_id).tool_access.allow) for node_id in _ENTRIES)
 
         assert qq - shell == {"qq_forward"} and shell <= qq
+        # 飞书那边没有把内容转给别的人或群的工具。
+        assert feishu == shell
 
     def test_the_narrow_example_has_no_file_or_command_tools_and_no_coder(self) -> None:
         data = yaml.safe_load((_ROOT / "defaults" / "nodes" / "qq.orchestrator.example.yaml").read_text(encoding="utf-8"))
@@ -81,8 +84,8 @@ class TestEntries:
 
 
 class TestEntryList:
-    def test_the_entry_list_is_the_two_entries_and_the_coder(self, tmp_path: Path) -> None:
-        expected = [_CODER, "bootstrap.shell_orchestrator", "qq.orchestrator"]
+    def test_the_entry_list_is_the_entries_and_the_coder(self, tmp_path: Path) -> None:
+        expected = [_CODER, _SHELL, "feishu.orchestrator", "qq.orchestrator"]
 
         assert [row["id"] for row in _discover_switchable_nodes(tmp_path, "")] == expected
         assert [node.id for node in find_root_nodes(scan_nodes(tmp_path))] == expected

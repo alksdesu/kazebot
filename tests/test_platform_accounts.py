@@ -32,7 +32,7 @@ from platforms.descriptor import (  # noqa: E402
     PlatformDescriptor,
     SecretField,
 )
-from platforms.registry import register_platform, unregister_platform  # noqa: E402
+from platforms.registry import PLATFORM_ENV, register_platform, unregister_platform  # noqa: E402
 from supervisor.api import create_app  # noqa: E402
 from supervisor.config_store import ConfigStore  # noqa: E402
 from supervisor.eventlog import EventLog  # noqa: E402
@@ -211,9 +211,9 @@ def roster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return path
 
 
-def _roster_accounts(path: Path) -> dict[str, tuple[str, str]]:
+def _roster_accounts(path: Path) -> dict[str, dict[str, str]]:
     rows = yaml.safe_load(path.read_text(encoding="utf-8"))["instances"]
-    return {row["id"]: (row.get("platform") or "", row.get("account") or "") for row in rows}
+    return {row["id"]: row["accounts"] for row in rows}
 
 
 @pytest.fixture
@@ -463,7 +463,7 @@ class TestAccountOwnership:
         )
 
         assert call("POST", "/v1/platforms/qq/account/switch", json={"account": _ACCOUNT}).status_code == 200
-        assert _roster_accounts(roster)["koki"] == ("qq", _ACCOUNT)
+        assert _roster_accounts(roster)["koki"] == {"qq": _ACCOUNT}
 
     def test_the_number_this_instance_already_holds_can_be_relogged(
         self, call, ops: _FakeOps, roster: Path,
@@ -483,7 +483,7 @@ class TestAccountOwnership:
         self, call, ops: _FakeOps, roster: Path, url: str, payload: dict[str, str],
     ) -> None:
         assert call("POST", url, json=payload).status_code == 200
-        assert _roster_accounts(roster) == {"rong": ("qq", _ACCOUNT), "koki": ("qq", _OTHER)}
+        assert _roster_accounts(roster) == {"rong": {"qq": _ACCOUNT}, "koki": {"qq": _OTHER}}
 
     @pytest.mark.parametrize("url", ["/v1/platforms/qq/account/pin", "/v1/qq/account/pin"])
     def test_pinning_records_the_number_that_was_scanned_in(
@@ -493,7 +493,7 @@ class TestAccountOwnership:
         ops.outcomes["pin"] = _OTHER
 
         assert call("POST", url).status_code == 200
-        assert _roster_accounts(roster)["koki"] == ("qq", _OTHER)
+        assert _roster_accounts(roster)["koki"] == {"qq": _OTHER}
 
     @pytest.mark.parametrize("url,payload", [
         ("/v1/platforms/qq/account/switch", {"account": _OTHER}),
@@ -687,6 +687,21 @@ class TestAccountWatch:
         accounts = PlatformAccounts(tmp_path)
 
         assert [platform.id for platform in accounts.watched_platforms()] == [QQ_NAPCAT.id]
+
+    def test_a_running_platform_without_account_ops_is_not_watched(
+        self, hook: _Hook, tmp_path: Path, otherchat: PlatformDescriptor, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PLATFORM_ENV, f"{otherchat.id},qq")
+
+        assert [platform.id for platform in PlatformAccounts(tmp_path).watched_platforms()] == [QQ_NAPCAT.id]
+
+    def test_a_platform_this_instance_does_not_run_is_not_watched(
+        self, hook: _Hook, tmp_path: Path, otherchat: PlatformDescriptor, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # 没在跑的平台没有号可查，轮询它只会一轮一轮地连不上。
+        monkeypatch.setenv(PLATFORM_ENV, otherchat.id)
+
+        assert PlatformAccounts(tmp_path).watched_platforms() == ()
 
     def test_without_state_the_watch_loop_does_not_start(self, tmp_path: Path) -> None:
         accounts = PlatformAccounts(tmp_path)

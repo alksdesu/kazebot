@@ -156,6 +156,17 @@ describe('折叠分区', () => {
 });
 
 // 眼下没有页面给分区传 error，名字的拼法还是得连这一档一起定死。
+describe('分区之间的分隔线', () => {
+  // 分隔线靠「不是容器里的末项」画出来：每块外面再套一层的话，个个都成了末项，线就全没了。
+  it('各分区是同一个容器里并排的兄弟节点', () => {
+    render(<PlatformTab />);
+
+    const sections = [...document.querySelectorAll('section[id^="section-"]')];
+    expect(sections.length).toBeGreaterThan(1);
+    expect(new Set(sections.map((node) => node.parentElement)).size).toBe(1);
+  });
+});
+
 describe('分区头的可访问名称', () => {
   const renderSection = (props: Partial<ComponentProps<typeof Section>>) => render(
     <Section id="demo" onToggle={() => undefined} open={false} summary="一行摘要" title="示例" {...props}>

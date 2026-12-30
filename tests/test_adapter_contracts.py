@@ -1,4 +1,4 @@
-"""适配器契约：任何平台都要过的一组断言，QQ 与只在测试里存在的 fakechat 各跑一遍。
+"""适配器契约：任何平台都要过的一组断言，QQ、飞书与只在测试里存在的 fakechat 各跑一遍。
 
 只断言平台无关的事：提交字段与身份、输出说明、外部平台硬规则、发送防重、出站渲染与降级、表情包选图与记账、审批、上下文重置、提醒回执。文案与协议细节归各平台自己的测试。
 """
@@ -334,21 +334,27 @@ class TestSendGuard:
             idempotency_key=key, conversation_key=trigger.conversation_key, source_inbound_seq=trigger.inbound_seq,
         )
 
-    def test_a_lost_acknowledgement_is_never_resent(self, driver: ContractDriver) -> None:
-        async def scenario() -> tuple[SendError, SendError]:
+    def test_a_lost_acknowledgement_never_shows_the_message_twice(self, driver: ContractDriver) -> None:
+        async def scenario() -> list[SendError]:
             trigger = await _group_trigger(driver)
             context = self._context(trigger, "reply-lost-ack")
             driver.fail_next_send(FAULT_LOST_ACK)
-            with pytest.raises(SendError) as first:
-                await driver.callbacks.send_reply(trigger, "the answer", [], delivery_context=context)
-            with pytest.raises(SendError) as retry:
-                await driver.callbacks.send_reply(trigger, "the answer", [], delivery_context=context)
-            return first.value, retry.value
+            failures: list[SendError] = []
+            for _ in range(2):
+                try:
+                    await driver.callbacks.send_reply(trigger, "the answer", [], delivery_context=context)
+                except SendError as error:
+                    failures.append(error)
+            return failures
 
-        first, retry = asyncio.run(scenario())
+        outcomes = [(error.retryable, error.ambiguous_ack) for error in asyncio.run(scenario())]
 
-        # 回执不明就进死信等人确认：自动重试同样报不明，不能赌一把再发一条。
-        assert [(error.retryable, error.ambiguous_ack) for error in (first, retry)] == [(False, True), (False, True)]
+        if driver.dedupes_sends:
+            # 带原去重键重发，平台只认一次：这一次失败可以重试，重试就成了。
+            assert outcomes == [(True, False)]
+        else:
+            # 回执不明就进死信等人确认：自动重试同样报不明，不能赌一把再发一条。
+            assert outcomes == [(False, True), (False, True)]
         assert _texts(driver, CHANNEL_GROUP, driver.room) == ["the answer"]
 
     def test_a_send_cut_off_by_shutdown_is_never_resent(self, driver: ContractDriver) -> None:
@@ -517,8 +523,10 @@ class TestStickers:
 
         first, replay = asyncio.run(scenario())
 
-        assert [delivery.images for delivery in first] == [(digest,)]
-        assert "hi" in first[0].text and "[表情" not in first[0].text
+        # 图能和字放一条的平台发一条，不能的字一条、图一条。
+        assert len(first) == (1 if driver.platform.capabilities.images.inline_with_text else 2)
+        assert [delivery.images for delivery in first if delivery.images] == [(digest,)]
+        assert "hi" in first[0].text and not any("[表情" in delivery.text for delivery in first)
         assert replay == []
         assert driver.sticker_sent_count(digest) == 1
 

@@ -5,7 +5,7 @@ import type { ReactNode } from 'react';
 
 import type { ConfigLiveState } from '../api/supervisorClient';
 import { ConnectionCard } from '../console/ConnectionCard';
-import { platformConsoleStore, readLinkFacts, type ConsoleState } from '../console/consoleStore';
+import { platformConsoleStore, readAdapterProcess, readLinkFacts, type ConsoleState } from '../console/consoleStore';
 import { joinNotes, nameBetween, nameWith } from '../console/format';
 import { QueueFacts, RecoveryFacts } from '../console/LinkFacts';
 import { PlatformProvider } from '../console/platformContext';
@@ -18,8 +18,10 @@ const OTHERCHAT: PlatformDescriptor = {
   id: 'otherchat',
   displayName: 'OtherChat',
   shortName: 'Other',
+  idShape: 'string',
   channels: [{ name: 'other_group', kind: 'group', hashed: true }],
   hasConfig: true,
+  hooks: [],
   entrypoints: [],
   connectionPeer: 'OtherChat 网关',
   connectionHint: '检查网关地址与接入密钥',
@@ -30,8 +32,10 @@ const WECHAT: PlatformDescriptor = {
   id: 'wechat',
   displayName: '微信',
   shortName: '微信',
+  idShape: 'string',
   channels: [{ name: 'wechat_group', kind: 'group', hashed: true }],
   hasConfig: true,
+  hooks: [],
   entrypoints: [],
   connectionPeer: '微信网关',
   connectionHint: '检查扫码状态',
@@ -354,6 +358,46 @@ describe('账号分区的摘要', () => {
     inPlatform({ ...OTHERCHAT, connectionPeer: '' }, <AccountSummary />);
 
     expect(screen.getByText('适配进程在线 · 平台未连接')).toBeTruthy();
+  });
+
+  // 连着 OneBot 不等于 QQ 还登着：被踢下线时链路照样是通的。
+  it('链路连着、登录态掉了要说出来', () => {
+    seed(live({ connected: true, online: false }));
+    inQq(<AccountSummary />);
+
+    expect(screen.getByText('适配进程在线 · NapCat 已连接 · 登录态离线')).toBeTruthy();
+  });
+
+  it('没连上时不再另说登录态', () => {
+    seed(live({ connected: false, online: false }));
+    inQq(<AccountSummary />);
+
+    expect(screen.getByText('适配进程在线 · NapCat 未连接')).toBeTruthy();
+  });
+
+  it('心跳断了、没在跑各说各的', () => {
+    seed(live({ connected: true }, true));
+    const view = inQq(<AccountSummary />);
+    expect(screen.getByText('适配进程心跳中断')).toBeTruthy();
+
+    view.unmount();
+    seed({ published: false, file: { exists: false, mtime_ns: 0, size: 0 } });
+    inQq(<AccountSummary />);
+    expect(screen.getByText('适配进程没在跑')).toBeTruthy();
+  });
+});
+
+describe('适配进程的处境', () => {
+  const processOf = (value: ConfigLiveState | null) => readAdapterProcess({ live: value } as unknown as ConsoleState);
+
+  it('一次都没读回来是不知道，不是没在跑', () => {
+    expect(processOf(null)).toBe('unknown');
+  });
+
+  it('没公布实况是没在跑，公布了但心跳断了是失联，其余是在线', () => {
+    expect(processOf({ published: false, file: { exists: false, mtime_ns: 0, size: 0 } })).toBe('down');
+    expect(processOf(live({}, true))).toBe('stale');
+    expect(processOf(live({}))).toBe('live');
   });
 });
 

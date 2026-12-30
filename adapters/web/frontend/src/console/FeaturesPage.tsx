@@ -14,7 +14,7 @@ import { useLiveRefresh } from './liveRefresh';
 import { fieldKeys } from './schemaNodes';
 import { useConsoleSchema, useSchemaStore } from './schemaStore';
 import { Section, SectionNote } from './Section';
-import { SectionAnchor, useSectionOpenState } from './sectionOpen';
+import { useSectionOpenState } from './sectionOpen';
 import { picksSection } from './sectionPick';
 
 /** 一个平台有没有换上当前这份全局文件。颜色之外文字自带状态，读屏也拿得到。 */
@@ -56,21 +56,20 @@ const FeatureSectionEntry = ({ deepLinked, fields, onToggle, open, section }: {
   const names = useMemo(() => fieldKeys(section.nodes), [section]);
   const pending = useDraftCount(names);
   return (
-    <SectionAnchor deepLinked={deepLinked} open={open}>
-      <Section
-        commitVerb="保存"
-        icon={section.icon}
-        id={section.id}
-        onToggle={() => onToggle(section.id)}
-        open={open}
-        pending={pending}
-        summary={null}
-        title={section.label}
-      >
-        <SectionNote>{section.note}</SectionNote>
-        <FeatureSectionBody fields={fields} names={names} section={section} />
-      </Section>
-    </SectionAnchor>
+    <Section
+      commitVerb="保存"
+      deepLinked={deepLinked}
+      icon={section.icon}
+      id={section.id}
+      onToggle={() => onToggle(section.id)}
+      open={open}
+      pending={pending}
+      summary={null}
+      title={section.label}
+    >
+      <SectionNote>{section.note}</SectionNote>
+      <FeatureSectionBody fields={fields} names={names} section={section} />
+    </Section>
   );
 };
 

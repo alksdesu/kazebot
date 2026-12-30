@@ -1,8 +1,8 @@
 // 词表编辑：名字、关键词、触发前缀共用。空格与全角符号都算词的一部分，所以只按回车确认。
 import { useState, type ReactNode } from 'react';
 
-import { Chip, Chips, Input } from './components';
-import { addWord, useConsoleStore, useInputRule, useWordList } from './consoleStore';
+import { Chip, Chips, ErrorText, Input } from './components';
+import { addWord, useConsoleStore, useInputRule, useWordList, wordIsValid } from './consoleStore';
 
 // 三种落位：开关格内跟着复选框缩进，Loose 里只留上边距，Panel 里贴边。
 export type ListSpacing = 'option' | 'loose' | 'panel';
@@ -35,9 +35,16 @@ export const WordList = ({ aside, configKey, label, placeholder, empty, spacing 
   const words = useWordList(configKey);
   const rule = useInputRule(configKey);
   const [pending, setPending] = useState('');
+  const [rejected, setRejected] = useState('');
 
   const commit = () => {
     const next = addWord(words, pending, rule);
+    if (next === words && pending.trim() && !wordIsValid(pending, rule)) {
+      // 留着输入的内容让人改，清掉了还得重打一遍。
+      setRejected('格式不对，没有加进去');
+      return;
+    }
+    setRejected('');
     setPending('');
     if (next !== words) setDraft(configKey, next);
   };
@@ -59,7 +66,7 @@ export const WordList = ({ aside, configKey, label, placeholder, empty, spacing 
       </Chips>
       <Input
         disabled={!rule}
-        onChange={(event) => setPending(event.target.value)}
+        onChange={(event) => { setPending(event.target.value); setRejected(''); }}
         onKeyDown={(event) => {
           if (event.key !== 'Enter') return;
           event.preventDefault();
@@ -69,6 +76,7 @@ export const WordList = ({ aside, configKey, label, placeholder, empty, spacing 
         value={pending}
         width="wide"
       />
+      {rejected && <ErrorText>{rejected}</ErrorText>}
     </div>
   );
 };

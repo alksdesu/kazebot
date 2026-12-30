@@ -65,25 +65,25 @@ def data_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code_root: Path) 
 def koki(data_root: Path) -> Path:
     workspace = data_root / "koki"
     (workspace / "data").mkdir(parents=True)
-    save_instance(workspace, instance_id="rong", label="主号", idx=0, account=_MAIN_ACCOUNT)
-    save_instance(workspace, instance_id="koki", label="小号", idx=1, account=_OLD_ACCOUNT)
+    save_instance(workspace, instance_id="rong", label="主号", idx=0, accounts={"qq": _MAIN_ACCOUNT})
+    save_instance(workspace, instance_id="koki", label="小号", idx=1, accounts={"qq": _OLD_ACCOUNT})
     return workspace
 
 
 def _report(workspace: Path, instance_id: str, account: str, platform: str = "qq") -> Path:
     path = config_layout.instance_account_path(workspace)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump({"id": instance_id, "platform": platform, "account": account}), encoding="utf-8")
+    path.write_text(yaml.safe_dump({"id": instance_id, "accounts": {platform: account}}), encoding="utf-8")
     return path
 
 
 def _accounts(workspace: Path) -> dict[str, str]:
-    return {row["id"]: row["account"] for row in load_instances(workspace)}
+    return {row["id"]: row["accounts"].get("qq", "") for row in load_instances(workspace)}
 
 
 def _stored_accounts(data_root: Path) -> dict[str, str]:
     rows = yaml.safe_load((data_root / "instances.yaml").read_text(encoding="utf-8"))["instances"]
-    return {row["id"]: row.get("account") or "" for row in rows}
+    return {row["id"]: row["accounts"].get("qq") or "" for row in rows}
 
 
 class TestWhereEachInstanceLives:
@@ -169,7 +169,7 @@ class TestRecordingAnAccount:
 
         assert roster.read_bytes() == before
         assert yaml.safe_load(config_layout.instance_account_path(koki).read_text(encoding="utf-8")) == {
-            "id": "koki", "platform": "qq", "account": _NEW_ACCOUNT,
+            "id": "koki", "accounts": {"qq": _NEW_ACCOUNT},
         }
         assert _accounts(koki)["koki"] == _NEW_ACCOUNT
 

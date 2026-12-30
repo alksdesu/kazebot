@@ -141,7 +141,7 @@ class TestSwitch:
     def test_another_platform_left_on_does_not_keep_it_running(
         self, service: StickerTaggingService, tmp_path: Path, vault: PlatformDescriptor,
     ) -> None:
-        # 一个实例只跑一个平台：盘上那份旧快照是换平台之前留下的，拿它当真就重新开始花钱。
+        # 实例没在跑的平台，盘上那份快照是撤掉它之前留下的，拿它当真就重新开始花钱。
         _publish(tmp_path, QQ_NAPCAT, False, SOURCE_ENV)
         _publish(tmp_path, vault, True, SOURCE_LEGACY)
 

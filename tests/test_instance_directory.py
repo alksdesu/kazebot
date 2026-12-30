@@ -92,13 +92,13 @@ def test_directory_is_public_and_contains_only_navigation_fields(app: FastAPI, w
 
 
 def test_authenticated_listing_retains_its_private_fields(app: FastAPI, workspace: Path) -> None:
-    _write(workspace, [{"id": "root", "label": "主号", "account": "private-account", "path": ""}])
+    _write(workspace, [{"id": "root", "label": "主号", "accounts": {"qq": "private-account"}, "path": ""}])
 
     response = _get(app, "/v1/instances", headers={"Authorization": "Bearer directory-test-token"})
 
     assert response.status_code == 200
     row = response.json()["instances"][0]
-    assert row["account"] == "private-account"
+    assert row["accounts"] == {"qq": "private-account"}
     assert row["id"] == "root"
     assert row["current"] is True
 

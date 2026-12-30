@@ -5,9 +5,11 @@ import hashlib
 import json
 import uuid
 from datetime import timedelta
-from typing import Any
+from typing import Any, Mapping
 
 from clonoth_sdk.task_status import MAX_DELIVERY_RECORDS, MAX_STATUS_TASKS
+from platforms.receipts import DESTINATION_PRIVATE, destination_scope
+from platforms.registry import find_platform
 
 from ._helpers import _now
 from .active_tasks import request_preview
@@ -70,14 +72,22 @@ def record_delivery_locked(state: Any, task: Task, receipt: dict[str, Any]) -> N
         task.delivery_records_omitted = True
 
 
+def _requester_scope(owner: Mapping[str, Any]) -> str:
+    """发起人私聊在回执里的去向摘要；不是从哪个平台的人那里来的任务给空串。"""
+    platform = find_platform(owner.get("platform"))
+    user_id = owner.get("user_id")
+    if platform is None or not user_id:
+        return ""
+    return destination_scope(platform.id, DESTINATION_PRIVATE, user_id)
+
+
 def item_of(state: Any, task: Task, now: Any) -> dict[str, Any]:
     ending = state._task_ending_locked(task, now)
     status = task.status.value
     if status in ("completed", "failed", "cancelled") and ending.continues:
         status = "finishing"
-    owner = state._platform_auth_origin_locked(task)[1]
-    requester_scope = hashlib.sha256(f"qq:private:{owner.get('user_id', '')}".encode()).hexdigest()
-    delivery = [{**row, "to_requester": owner.get("platform") == "qq" and bool(owner.get("user_id")) and row["destination_scope"] == requester_scope}
+    requester_scope = _requester_scope(state._platform_auth_origin_locked(task)[1])
+    delivery = [{**row, "to_requester": bool(requester_scope) and row["destination_scope"] == requester_scope}
                 for row in task.delivery_receipts.values()]
     counts = {kind: {status: 0 for status in ("pending", "sent", "failed", "unknown")} for kind in ("file", "message")}
     for row in delivery:

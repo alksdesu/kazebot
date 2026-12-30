@@ -6,17 +6,10 @@ import os
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List
 from nonebot.adapters.onebot.v11 import Bot, Event, Message, MessageSegment
+from adapters._shared.inbound_queue import ReplyWaiter
 from platforms.inbound import InboundFacts
 
 from . import identity
-
-
-@dataclass
-class RecentAttachmentEntry:
-    attachment: Dict[str, Any]
-    created_at: float
-    sender_id: str
-    message_id: str
 
 
 @dataclass
@@ -119,10 +112,7 @@ class InboundText:
         return replace(self, text=transform(self.text), merge_text=transform(self.merge_text))
 
 
-@dataclass
-class QueueReplyWaiter:
-    event: asyncio.Event
-    inbound_seq: int = 0
+QueueReplyWaiter = ReplyWaiter
 
 
 @dataclass(frozen=True)

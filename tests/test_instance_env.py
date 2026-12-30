@@ -529,12 +529,16 @@ class TestTheCodeLinksAnInstanceGets:
 
 
 class TestTheDeployedUnitsCanReachTheSharedConfig:
-    @pytest.mark.parametrize("unit", ["kazebot@.service", "kazebot-qq@.service"], ids=lambda p: str(p))
+    @pytest.mark.parametrize(
+        "unit", ["kazebot@.service", "kazebot-qq@.service", "kazebot-feishu@.service"], ids=lambda p: str(p),
+    )
     def test_each_per_instance_unit_opens_the_shared_directory(self, unit: str) -> None:
         # 加入共享组后 config/ 是指到这下面的链接，systemd 按真实路径判权限，不放开就一个字节都写不进去。
         assert f"ReadWritePaths=-{DATA_ROOT}/shared" in _directives(SYSTEMD / unit)
 
-    @pytest.mark.parametrize("unit", ["kazebot@.service", "kazebot-qq@.service"], ids=lambda p: str(p))
+    @pytest.mark.parametrize(
+        "unit", ["kazebot@.service", "kazebot-qq@.service", "kazebot-feishu@.service"], ids=lambda p: str(p),
+    )
     def test_a_host_without_the_directory_still_starts(self, unit: str) -> None:
         # 前面那个 - 没了的话，没建过共享目录的机器上单元直接起不来。
         line = next(l for l in _directives(SYSTEMD / unit) if l.endswith(f"{DATA_ROOT}/shared"))
@@ -552,9 +556,10 @@ class TestTheDeployedUnitsCanReachTheSharedConfig:
 
         assert "-m 0700" in line
 
-    def test_the_installer_drops_in_the_same_permission_for_the_single_instance_unit(self) -> None:
-        # 单机装出来的主实例走的是不带 @ 的 kazebot-qq.service，它拿不到 @ 单元里那一行。
+    def test_the_installer_drops_in_the_same_permission_for_the_single_instance_units(self) -> None:
+        # 单机装出来的主实例走的是不带 @ 的适配单元，它们拿不到 @ 单元里那一行。
         body = INSTALLER.read_text(encoding="utf-8")
 
-        assert "kazebot-qq.service.d/20-shared-config.conf" in body
+        assert "for adapter in kazebot-qq kazebot-feishu; do" in body
+        assert "$adapter.service.d/20-shared-config.conf" in body
         assert "ReadWritePaths=-$DATA_ROOT/shared" in body

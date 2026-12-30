@@ -23,6 +23,29 @@ def image_part_url(part: Any) -> str:
     return ""
 
 
+MEDIA_PART = "media_url"
+MEDIA_KINDS = ("audio", "video")
+
+
+def media_part(url: str, mime_type: str) -> dict[str, Any]:
+    """一段音频或视频的内容块。本体和图片一样是文件，块里只有地址和 MIME。"""
+    return {"type": MEDIA_PART, MEDIA_PART: {"url": url, "mime_type": mime_type}}
+
+
+def media_part_source(part: Any) -> tuple[str, str]:
+    """一个音视频内容块的（地址，MIME）。不是这种块或者不成形，两样都给空串。"""
+    value = part.get(MEDIA_PART) if isinstance(part, dict) and part.get("type") == MEDIA_PART else None
+    if not isinstance(value, dict):
+        return "", ""
+    return str(value.get("url") or "").strip(), str(value.get("mime_type") or "").strip()
+
+
+def media_kind(mime_type: str) -> str:
+    """MIME 属于 audio 还是 video，都不是给空串。"""
+    major = str(mime_type or "").partition("/")[0].strip().lower()
+    return major if major in MEDIA_KINDS else ""
+
+
 def split_data_url(url: str) -> tuple[str, str] | None:
     """data:<mime>;base64,<data> → (mime, data)。不是这个形状返回 None。"""
     text = url or ""
@@ -163,6 +186,9 @@ class BaseProvider(ABC):
     # 这家的模型默认收不收图片。渠道块里显式写了 supports_vision 就以那个为准。
     # 带图消息按它决定走主模型还是绕去视觉节点，猜错只是绕一趟，不至于出错。
     default_supports_vision: bool = True
+
+    # 这家的请求格式收不收音频、视频本体。不收的在发出去之前换成一行说明。
+    accepts_media: bool = False
 
     # 这家默认的接口地址。渠道块留空时用它，列模型时也用它。
     default_base_url: str = ""

@@ -183,6 +183,14 @@ class TestConversationRekey:
         ConversationRekey({OLD: BOUND}).rewrite(record, OLD, BOUND, platforms=("platform",))
         assert record == {"platform": "matrix", "created_platform": "qq"}
 
+    def test_rewrite_drops_an_entry_node_only_when_the_platform_changes(self, matrix: PlatformDescriptor) -> None:
+        bound = {"entry_node_id": "qq.orchestrator", "node_id": "qq.orchestrator"}
+        rekeyed = {"entry_node_id": "qq.orchestrator"}
+        ConversationRekey({OLD: BOUND}).rewrite(bound, OLD, BOUND, entry_nodes=("entry_node_id",))
+        ConversationRekey({OLD: NEW}).rewrite(rekeyed, OLD, NEW, entry_nodes=("entry_node_id",))
+        assert bound == {"entry_node_id": "", "node_id": "qq.orchestrator"}
+        assert rekeyed == {"entry_node_id": "qq.orchestrator"}
+
 
 class TestSessionRegistry:
     def _store(self, tmp_path: Path) -> tuple[SessionStore, Path]:
@@ -219,6 +227,20 @@ class TestSessionRegistry:
         assert count == RekeyCount(2, 1)
         assert conversation_map[NEW] == "s-old"
         assert _registry(path)["s-new"]["reset"] is True
+
+    @pytest.mark.parametrize(("target", "remembered"), [(NEW, "qq.orchestrator"), (BOUND, "")])
+    def test_the_recorded_entry_node_stays_with_its_platform(
+        self, tmp_path: Path, matrix: PlatformDescriptor, target: str, remembered: str,
+    ) -> None:
+        # 不带入口节点的入站照会话记着的跑：换了平台还留着，就是在新平台上跑旧平台的节点。
+        store, path = self._store(tmp_path)
+        store.update_entry_node("s-old", "qq.orchestrator")
+        store.update_entry_node("s-other", "qq.orchestrator")
+
+        rekey_session_registry(path, ConversationRekey({OLD: target}), apply=True)
+
+        sessions, _, _, _ = SessionStore(path).load()
+        assert (sessions["s-old"].entry_node_id, sessions["s-other"].entry_node_id) == (remembered, "qq.orchestrator")
 
     def test_a_source_with_only_reset_sessions_leaves_the_target_active(self, tmp_path: Path) -> None:
         store, path = self._store(tmp_path)
@@ -328,6 +350,21 @@ class TestSchedules:
         assert count == RekeyCount(1)
         assert {item["id"]: item["conversation_key"] for item in load_schedules(tmp_path)} == {
             "morning": NEW, "evening": OTHER,
+        }
+
+    @pytest.mark.parametrize(("target", "remembered"), [(NEW, "qq.orchestrator"), (BOUND, "")])
+    def test_the_entry_node_a_schedule_was_made_under_stays_with_its_platform(
+        self, tmp_path: Path, matrix: PlatformDescriptor, target: str, remembered: str,
+    ) -> None:
+        save_schedules(tmp_path, [
+            {"id": "morning", "cron": "0 9 * * *", "text": "早", "conversation_key": OLD, "entry_node_id": "qq.orchestrator"},
+            {"id": "evening", "cron": "0 21 * * *", "text": "晚", "conversation_key": OTHER, "entry_node_id": "qq.orchestrator"},
+        ])
+
+        rekey_schedules(schedules_path(tmp_path), ConversationRekey({OLD: target}), apply=True)
+
+        assert {item["id"]: (item["conversation_key"], item["entry_node_id"]) for item in load_schedules(tmp_path)} == {
+            "morning": (target, remembered), "evening": (OTHER, "qq.orchestrator"),
         }
 
     def test_a_preview_leaves_the_file_alone(self, tmp_path: Path) -> None:

@@ -15,6 +15,7 @@ from .descriptor import (
     HOOK_TRIGGER_POLICY,
     ID_NUMERIC,
     ID_SCOPE_PLATFORM,
+    ID_STRING,
     MENTION_NATIVE,
     STATE_ACTIVE_ACCOUNT,
     STATE_ALIASES,
@@ -134,4 +135,60 @@ QQ_NAPCAT = PlatformDescriptor(
     entrypoints=("bot.py",),
 )
 
-BUILTIN_PLATFORMS: tuple[PlatformDescriptor, ...] = (QQ_NAPCAT,)
+_MB = 1024 * 1024
+
+# open_id 按应用发，换一个应用同一个人就是另一串：id_scope 留在默认的按账号分，账号是 App ID。
+FEISHU = PlatformDescriptor(
+    id="feishu",
+    display_name="飞书",
+    short_name="飞书",
+    connection_hint="检查 App ID 与 App Secret、事件订阅是否选了长连接、应用是否已发布",
+    connection_peer="飞书开放平台",
+    # 国际版 Lark 是同一套接口，只是域名不同。
+    aliases=frozenset({"lark"}),
+    channels=(
+        ChannelDescriptor("feishu_group", CHANNEL_GROUP),
+        ChannelDescriptor("feishu_private", CHANNEL_PRIVATE),
+        ChannelDescriptor("feishu_unknown", CHANNEL_OTHER),
+    ),
+    id_shape=ID_STRING,
+    config_path="config/feishu.yaml",
+    profiles_path="config/feishu_user_profiles.yaml",
+    hooks={
+        HOOK_TRIGGER_POLICY: "adapters._shared.trigger_policy",
+        HOOK_CONSOLE_SCHEMA: "adapters.feishu.console_layout",
+        HOOK_PROCESS_ENV: "adapters.feishu.process_env",
+    },
+    # 按驱动现在做得到的填：平台能撤回、能改消息，驱动没接就不声明。
+    # 字数不写死，富文本按请求体字节数截断；条数由 output.max_reply_parts 管。
+    capabilities=PlatformCapabilities(
+        markdown=True,
+        mention=MENTION_NATIVE,
+        mention_everyone=True,
+        quote=True,
+        reactions=frozenset({CHANNEL_GROUP, CHANNEL_PRIVATE}),
+        # 驱动把图单独发一条，不和正文混排。
+        images=ImageSupport(
+            formats=frozenset({"png", "jpeg", "gif", "webp", "bmp"}),
+            max_bytes=10 * _MB,
+            inline_with_text=False,
+            upload_first=True,
+        ),
+    ),
+    secrets=(
+        SecretField("app_secret", "App Secret", env="FEISHU_APP_SECRET"),
+        # 改了它已有的会话键全部失配，记忆目录分叉到新命名空间。
+        SecretField(
+            "conversation_hash_secret",
+            "会话键摘要密钥",
+            env="FEISHU_CONVERSATION_HASH_SECRET",
+            file="data/platforms/feishu/conversation_hash_secret",
+        ),
+    ),
+    # 应用是实例的身份：共享组里跟着配置走，两个实例就成了同一个机器人。
+    instance_env=("FEISHU_APP_ID", "FEISHU_DOMAIN"),
+    account_env="FEISHU_APP_ID",
+    entrypoints=("feishu_bot.py",),
+)
+
+BUILTIN_PLATFORMS: tuple[PlatformDescriptor, ...] = (QQ_NAPCAT, FEISHU)

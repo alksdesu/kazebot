@@ -20,7 +20,7 @@ from typing import Any, Awaitable, Callable
 
 from clonoth_runtime import get_float, get_int
 from plugin_runtime import PluginExecutionError
-from providers.base import content_text
+from providers.base import MEDIA_PART, content_text, media_kind, media_part_source
 
 from .builtin.usage_tracker import accumulate_usage
 from .compact import estimate_message_tokens, is_tool_result_message, total_content_chars
@@ -429,12 +429,26 @@ def _render_arguments(arguments: dict[str, Any]) -> str:
     return _clip(rendered, _MAX_ARGUMENT_CHARS)
 
 
+_CARRIED_LABELS = {"audio": "音频", "video": "视频"}
+
+
+def _carried(content: Any) -> list[str]:
+    """消息带着哪几种本体进不了摘要的东西：图片、音频、视频，各说一次。"""
+    kinds: list[str] = []
+    for part in content if isinstance(content, list) else ():
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "image_url":
+            kinds.append("图片")
+        elif part.get("type") == MEDIA_PART:
+            kinds.append(_CARRIED_LABELS.get(media_kind(media_part_source(part)[1]), "附件"))
+    return list(dict.fromkeys(kinds))
+
+
 def _render_message(message: dict[str, Any], result_chars: int) -> list[str]:
     role = str(message.get("role") or "")
     text = content_text(message.get("content"))
-    has_image = isinstance(message.get("content"), list) and any(
-        isinstance(part, dict) and part.get("type") == "image_url" for part in message["content"]
-    )
+    carried = _carried(message.get("content"))
     if is_tool_result_message(message):
         status = _STATUS_LABELS.get(tool_status(message), "")
         label = f"{message.get('name') or '工具'}，{status}" if status else str(message.get("name") or "工具")
@@ -450,8 +464,8 @@ def _render_message(message: dict[str, Any], result_chars: int) -> list[str]:
     speaker = "用户" if role == "user" else role or "消息"
     if text.strip():
         lines.append(f"{speaker}：{_clip(text.strip(), result_chars)}")
-    if has_image:
-        lines.append(f"{speaker}：[附带图片]")
+    if carried:
+        lines.append(f"{speaker}：[附带{'、'.join(carried)}]")
     return lines
 
 

@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from engine.memory_namespace import is_valid_subject
+from engine.memory_namespace import conversation_namespace, is_memory_namespace, is_valid_subject
 from file_lock import exclusive_lock
 
 log = logging.getLogger(__name__)
@@ -88,19 +88,38 @@ def subject_display_names(workspace_root: Path) -> dict[str, str]:
     return {alias: name for alias, name in names.items() if name not in duplicated}
 
 
+_PRIVATE_NAMESPACE = "private_namespace"
+
+
+def private_namespace_of(entry: Any) -> str:
+    """名册里记着的这个人和 bot 私聊的记忆目录，没记过是空串。"""
+    text = str(entry.get(_PRIVATE_NAMESPACE) or "").strip() if isinstance(entry, dict) else ""
+    return text if is_memory_namespace(text) else ""
+
+
+def private_partner(roster: dict[str, dict[str, Any]], namespace: Any) -> str:
+    """这个记忆目录是谁和 bot 的私聊，不是谁的私聊就给空串。"""
+    text = str(namespace or "").strip()
+    if not text:
+        return ""
+    return next((alias for alias, entry in roster.items() if private_namespace_of(entry) == text), "")
+
+
 def record_interaction(
-    workspace_root: Path, subject: str, *, now: str = "", display_name: Any = "",
+    workspace_root: Path, subject: str, *, now: str = "", display_name: Any = "", private_conversation: Any = "",
 ) -> bool:
     """Enroll *subject* on a direct interaction and return whether the file changed.
 
     只在本人主动找 bot 时调用 —— bot 因关键词或随机回复插话不算，否则群一活跃
     所有人迟早都会被建档，「只有交互过的人才有档案」这条门槛就废了。
+    private_conversation 是这次私聊的会话键，群里的互动不给：跨渠道认人之后，靠它找到这个人在别的渠道上的私聊记忆。
     """
     text = str(subject or "").strip()
     if not is_valid_subject(text):
         return False
     stamp = now or datetime.now(timezone.utc).isoformat()
     display = _clean_display_name(display_name)
+    private = conversation_namespace(private_conversation)
     try:
         # 各平台各一个进程往这一份名册里登记，进程内的锁管不到别的进程，会冲掉别人刚登记的人。
         with exclusive_lock(_roster_lock_path(workspace_root)):
@@ -115,10 +134,29 @@ def record_interaction(
             # 改了名就跟着改：认人靠的是他现在用的名字，不是第一次见到的那个。
             if display:
                 entry["display_name"] = display
+            if private:
+                entry[_PRIVATE_NAMESPACE] = private
             _write_roster(roster_path(workspace_root), roster)
     except Exception as write_error:
         log.warning("memory subject roster write failed: %s", write_error)
         return False
+    return True
+
+
+def record_private_namespace(workspace_root: Path, subject: str, namespace: str) -> bool:
+    """给一个已经建档的人补记他和 bot 私聊的记忆目录，返回名册变了没有。
+
+    升级时离线补用：加这个字段之前就私聊过、之后没再来的人，光靠 record_interaction 等不到。
+    """
+    if not is_memory_namespace(namespace):
+        return False
+    with exclusive_lock(_roster_lock_path(workspace_root)):
+        roster = load_roster(workspace_root)
+        entry = roster.get(str(subject or "").strip())
+        if entry is None or private_namespace_of(entry) == namespace:
+            return False
+        entry[_PRIVATE_NAMESPACE] = namespace
+        _write_roster(roster_path(workspace_root), roster)
     return True
 
 
@@ -156,6 +194,9 @@ def _merged_entry(kept: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]
     ), "")
     if display:
         merged["display_name"] = display
+    private = private_namespace_of(kept) or private_namespace_of(other)
+    if private:
+        merged[_PRIVATE_NAMESPACE] = private
     return merged
 
 

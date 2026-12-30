@@ -253,6 +253,35 @@ class LiveKey:
         return self.coerce(self.default, self.default), SOURCE_DEFAULT
 
 
+def grant_name(capability_key: str) -> str:
+    return f"grant_{capability_key}"
+
+
+def grant_keys(capabilities: Iterable[capability.Capability] = capability.CAPABILITIES) -> tuple[LiveKey, ...]:
+    """逐项能力的授权档位键，平台只声明自己接了的那几项。默认全是 admin：只有管理员名单说了算。
+
+    控制台按适配器公布的能力清单画这一块，档位键自己不带控件。
+    """
+    return tuple(
+        LiveKey(
+            grant_name(cap.key), f"permissions.capabilities.{cap.key}",
+            grant_for(cap.key), cap.default,
+            note=(
+                "群主/群管拿到后只能作用于自己那个群"
+                if cap.group_scoped
+                else "影响面超出单个群，只能给管理员名单"
+            ),
+        )
+        for cap in capabilities
+    )
+
+
+def grant_reader(live: Any) -> Callable[[str], Any]:
+    """从运行期配置里读某项能力眼下的档位，交给能力门用。"""
+    return lambda capability_key: getattr(live, grant_name(capability_key))
+
+
+
 def _dig(document: Mapping[str, Any], dotted: str) -> Any:
     cur: Any = document
     for part in dotted.split("."):

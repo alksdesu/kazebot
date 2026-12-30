@@ -1,52 +1,35 @@
-"""Pure attachment-selection policy for the OneBot adapter.
+"""Pure attachment-selection policy shared by the platform adapters.
 
-Kept free of NoneBot imports so the ambiguity rules can be regression-tested even
-when optional platform dependencies are not installed in the core test environment.
+Which follow-up points at an attachment sent a moment ago, and which recent one it may pick up.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Iterable
 
-from engine.attachments import blocked_file_reject_reason, normalize_extension
+RECENT_IMAGE_MAX_ITEMS = 20
+RECENT_IMAGE_MAX_AGE_SEC = 60.0
+RECENT_FILE_MAX_ITEMS = 6
+RECENT_FILE_MAX_AGE_SEC = 180.0
+IMAGE_UNBOUND_HINT = (
+    "当前消息或引用链未能绑定到可确认的图片；不得从聊天历史猜测图片内容，请让用户重新发送或直接引用原图。"
+)
 
 
-# Inbound files are relayed back out by qq_forward and inlined into prompts, so the gate is a
-# whitelist: an unknown extension is refused instead of stored.
-INBOUND_FILE_ALLOWED_EXTENSIONS: frozenset[str] = frozenset({
-    "txt", "md", "markdown", "log", "csv", "tsv", "json", "jsonl", "yaml", "yml",
-    "xml", "html", "htm", "css", "ini", "toml", "conf", "cfg", "sql", "srt", "vtt",
-    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "odt", "ods", "odp", "epub",
-    "png", "jpg", "jpeg", "gif", "webp", "bmp",
-    "mp3", "wav", "flac", "m4a", "aac", "ogg", "opus", "amr",
-    "mp4", "mkv", "mov", "webm", "avi",
-    "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst",
-    "py", "c", "h", "cpp", "hpp", "cs", "java", "go", "rs", "rb", "php", "lua", "kt",
-    "swift", "patch", "diff",
-})
+@dataclass
+class RecentAttachmentEntry:
+    """One attachment seen in a conversation, kept so a later text-only follow-up can find it."""
 
-def inbound_file_reject_reason(name: str, content: bytes = b"", *, extra_allowed: Iterable[str] = ()) -> str:
-    """Return an error code for a refused inbound file, or "" when it is accepted.
-
-    Codes: "unsupported_type", "executable_content". extra_allowed widens the whitelist but
-    can never unlock a blocked type: a renamed executable is still caught by the header check.
-    """
-    blocked = blocked_file_reject_reason(name, content)
-    if blocked:
-        return blocked
-    ext = normalize_extension(name)
-    if not ext:
-        return "unsupported_type"
-    # extra_allowed 是裸扩展名（"ipynb" / ".ipynb"），不是文件名，不能走 normalize_extension。
-    extra = {str(item).strip().lower().lstrip(".") for item in extra_allowed} - {""}
-    if ext in INBOUND_FILE_ALLOWED_EXTENSIONS or ext in extra:
-        return ""
-    return "unsupported_type"
+    attachment: dict[str, Any]
+    created_at: float
+    sender_id: str
+    message_id: str
 
 
 def looks_like_file_query(text: str) -> bool:
     """Detect a follow-up that points at a file just sent to the group.
 
-    QQ 的群文件是独立一条消息、带不了 @，所以「读一下上面那个」永远是下一条才来。
+    有的平台上群文件是独立一条消息、带不了 @，所以「读一下上面那个」永远是下一条才来。
     只认明确提到文件的说法，别把「看看这个」这种含糊指代也算进来。
     """
     value = str(text or "").strip().lower()
@@ -119,7 +102,7 @@ def select_recent_attachment_entries(
 ) -> list[dict[str, Any]]:
     """Select the latest single-message attachment batch from the current sender.
 
-    Never falls back across senders and never combines separate QQ messages. This
+    Never falls back across senders and never combines separate messages. This
     prevents a follow-up such as “再仔细看看图” from silently receiving an older,
     unrelated image. An empty sender key matches nobody: senders without a usable
     identity would otherwise share one bucket.

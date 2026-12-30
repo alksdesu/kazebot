@@ -19,8 +19,9 @@ import {
 import { useRequestGuard } from '../hooks/useRequestGuard';
 import { useUnsavedChanges } from '../hooks/useUnsavedChanges';
 import { appendSentence } from '../utils/sentence';
+import { AccountSection, SHARE_SECTION } from './accountSections';
 import { restartRefusal, unreadRestartMessage } from '../utils/systemStatus';
-import { Block, Button, Facts, Footnote, Input, ItemTitle, List, Panel, Row, Tag } from './components';
+import { Button, Facts, Footnote, Input, ItemTitle, List, Panel, Row, Tag } from './components';
 import { errorMessage } from '../api/request';
 
 const DESC = 'text-xs text-[var(--duties-secondary)]';
@@ -189,7 +190,17 @@ export const ConfigShareGroups = ({ token }: { token: string }) => {
     ));
   };
 
-  return <Block title="共享配置" hint="进了同一个组的实例共用整套配置：人格、技能、工具、MCP、模型渠道与密钥、policy、平台配置都在里面，同平台、跨平台都行。记忆永远各自一份。">
+  const summary = !overview ? (error ? '共享配置没读到' : '正在读取…')
+    : !overview.available ? '这台机器上用不了'
+      : current ? `在共享组「${current}」里`
+        : overview.groups.length ? `没加入共享组，有 ${overview.groups.length} 个可加入` : '没有和别的实例共享';
+
+  return <AccountSection
+    id={SHARE_SECTION}
+    note="进了同一个组的实例共用整套配置：人格、技能、工具、MCP、模型渠道与密钥、policy、平台配置都在里面，同平台、跨平台都行。记忆永远各自一份。"
+    summary={summary}
+    title="共享配置"
+  >
     <div className="mb-3 flex flex-wrap items-center gap-3">
       <Button disabled={loading || busy} onClick={reload} tone="quiet">刷新共享组</Button>
     </div>
@@ -239,5 +250,5 @@ export const ConfigShareGroups = ({ token }: { token: string }) => {
     {overview && overview.archives.length > 0 && <Footnote>
       本实例加入共享组时归档的旧配置：{overview.archives.join('、')}。要找回来，在服务器上把它挪回 config/（先退出共享组）。
     </Footnote>}
-  </Block>;
+  </AccountSection>;
 };

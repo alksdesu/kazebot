@@ -365,6 +365,7 @@ install_units() {
   install -m 0644 -o root -g root \
     "$REPO/deploy/systemd/kazebot.service" \
     "$REPO/deploy/systemd/kazebot-qq.service" \
+    "$REPO/deploy/systemd/kazebot-feishu.service" \
     "$REPO/deploy/systemd/napcat-account.path" \
     "$REPO/deploy/systemd/napcat-account.service" \
     "$REPO/deploy/systemd/kazebot-host-cleanup.service" \
@@ -375,6 +376,8 @@ install_units() {
   # 控制台的换号、钉自动登录靠它把请求交给 root；不启用的话那几个按钮只会等到超时。
   systemctl enable --now napcat-account.path >/dev/null 2>&1
   info "kazebot.service / kazebot-qq.service / kazebot-host-cleanup.timer / napcat-account.path"
+  # 飞书适配单元只落盘不启用，要接飞书时跑 deploy/add_channel.sh。
+  info "kazebot-feishu.service（未启用）"
 }
 
 start_and_verify() {

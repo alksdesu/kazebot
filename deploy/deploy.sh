@@ -142,4 +142,4 @@ if ! pgrep -f "python -m engine" >/dev/null; then
 fi
 
 echo "[deploy] 好了："
-pgrep -af "python -m engine|python -m supervisor.main|python bot.py"
+pgrep -af "python -m engine|python -m supervisor.main|python bot.py|python feishu_bot.py"

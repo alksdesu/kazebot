@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 import yaml
 
+from adapters._shared.memory_hints import STICKY_TTL_SEC
 from engine import memory_subjects
 from engine.builtin.knowledge_inject import save_memory
 from engine.memory_namespace import conversation_namespace
@@ -216,7 +217,7 @@ class TestAdapterCollection:
         message = [{"type": "at", "data": {"qq": "10011"}}]
 
         self._collect(runtime, self._event(10001, message), "你认识他吗")
-        clock = runtime.message_text.time.monotonic() + runtime.anonymize._SUBJECT_STICKY_TTL_SEC + 1
+        clock = runtime.message_text.time.monotonic() + STICKY_TTL_SEC + 1
         monkeypatch.setattr(runtime.message_text.time, "monotonic", lambda: clock)
 
         assert other not in self._collect(runtime, self._event(10001), "他电话多少")
@@ -393,3 +394,10 @@ class TestHintPlumbing:
     def test_the_orchestrator_is_told_not_to_reveal_where_a_memory_came_from(self, node_id: str) -> None:
         # 跨会话共享意味着 bot 可能说漏「你在别的群说过」，代码层拦不住。
         assert "不得转述来源" in assembled_prompt(node_id)
+
+    @pytest.mark.parametrize("node_id", ["qq.orchestrator", "qq.orchestrator.example", "bootstrap.shell_orchestrator"])
+    def test_the_orchestrator_is_told_what_the_cross_channel_marks_mean(self, node_id: str) -> None:
+        # 来源标注和「同一个人」那句是代码拼进提示词的，不交代的话模型会当成记忆正文。
+        prompt = assembled_prompt(node_id)
+
+        assert "〔来源：" in prompt and "同一个人在不同渠道上的身份" in prompt

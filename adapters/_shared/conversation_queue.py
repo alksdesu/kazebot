@@ -87,6 +87,14 @@ class ConversationQueue(Generic[Item]):
             self._active.discard(key)
             self._condition.notify_all()
 
+    async def drop(self, key: Hashable) -> list[Item]:
+        """把这个会话还没开始处理的都拿掉，交给调用方善后。正在处理的那件不动。"""
+        async with self._condition:
+            dropped = [item for queued_key, item in self._items if queued_key == key]
+            self._items = deque(entry for entry in self._items if entry[0] != key)
+            self._open.pop(key, None)
+            return dropped
+
     async def wake_all(self) -> None:
         """worker 数量变了，让所有等着的 worker 重新判一次要不要退。"""
         async with self._condition:

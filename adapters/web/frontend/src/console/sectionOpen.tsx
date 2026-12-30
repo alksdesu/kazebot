@@ -1,4 +1,4 @@
-// 折叠分区的展开状态：按浏览器记住，深链指名的那一块无条件展开并滚过去。平台页和全局默认页共用。
+// 折叠分区的展开状态：按浏览器记住，深链指名的那一块无条件展开。平台页、全局默认页和账号与连接页共用。
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 
 import { useViewStore } from '../store/viewStore';
@@ -55,17 +55,20 @@ export function useSectionOpenState(storeKey: string): SectionOpenState {
   return { isOpen, requested, toggle };
 }
 
-/** 深链进来要滚到这一块。等展开渲染完再滚，否则量到的是收起时的位置。 */
-export const SectionAnchor = ({ children, deepLinked, open }: {
-  children: ReactNode;
-  deepLinked: boolean;
-  open: boolean;
-}) => {
-  const anchor = useRef<HTMLDivElement>(null);
+/** 深链进来要滚到的那个元素。等展开渲染完再滚，否则量到的是收起时的位置。 */
+export function useDeepLinkScroll<T extends HTMLElement>(deepLinked: boolean, open: boolean) {
+  const anchor = useRef<T>(null);
   useEffect(() => {
     if (!deepLinked || !open) return;
     // 可选调用：jsdom 和一些内嵌浏览器没有这个方法，缺它不该把整页打挂。
     anchor.current?.scrollIntoView?.({ block: 'start' });
   }, [deepLinked, open]);
-  return <div ref={anchor}>{children}</div>;
-};
+  return anchor;
+}
+
+/** 不折叠的块也能被深链指到。折叠分区自己带着这个锚，不要再套一层：套了它就成了各自容器里的末项，分隔线全没了。 */
+export const SectionAnchor = ({ children, deepLinked, open }: {
+  children: ReactNode;
+  deepLinked: boolean;
+  open: boolean;
+}) => <div ref={useDeepLinkScroll<HTMLDivElement>(deepLinked, open)}>{children}</div>;

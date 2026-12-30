@@ -953,7 +953,7 @@ export interface AccountStatus {
   quick_login?: QuickLoginTarget[];
 }
 
-/** 一个后端实例 = 一个 bot，只跑一个平台、登一个号。多开时它们共用域名，各自挂在 path 下。 */
+/** 一个后端实例 = 一个 bot，可以同时跑几个渠道、每个渠道登一个号。多开时它们共用域名，各自挂在 path 下。 */
 export interface ConsoleInstance {
   id: string;
   label: string;
@@ -962,10 +962,8 @@ export interface ConsoleInstance {
   current: boolean;
   /** 序号，决定端口。老清单没有这个字段时后端给 -1。 */
   idx?: number;
-  /** 这个实例跑的平台 id。 */
-  platform?: string;
-  /** 登记的账号；还没登录过是空串。 */
-  account?: string;
+  /** 这个实例跑的各渠道登记的账号，按平台 id；还没登录过的是空串。老后端不给时是空的。 */
+  accounts: Record<string, string>;
   provisioning?: InstanceProgress;
 }
 
@@ -1007,7 +1005,7 @@ export function instanceOwning(
   instances: ConsoleInstance[],
 ): ConsoleInstance | null {
   if (!account) return null;
-  return instances.find((row) => row.platform === platformId && row.account === account) ?? null;
+  return instances.find((row) => row.accounts[platformId] === account) ?? null;
 }
 
 /**
@@ -1041,8 +1039,7 @@ const CONSOLE_INSTANCE = {
   path: TEXT,
   current: BOOLEAN,
   idx: optional(NUMBER),
-  platform: optional(TEXT),
-  account: optional(TEXT),
+  accounts: optional(recordOf(TEXT)),
   provisioning: optional(OBJECT),
 };
 
@@ -1053,6 +1050,7 @@ export async function getInstances(token: string): Promise<ConsoleInstance[]> {
   const body = shaped(what, await jsonOf(what, resp), {});
   return shapedRows(what, body.instances, CONSOLE_INSTANCE, 'instances').map((row, index): ConsoleInstance => ({
     ...row,
+    accounts: row.accounts ?? {},
     provisioning: row.provisioning
       && shaped(what, row.provisioning, INSTANCE_PROGRESS, at(at('instances', index), 'provisioning')),
   }));
@@ -1066,8 +1064,8 @@ export interface InstancePlan {
   prefix: string;
   ports: Record<string, number>;
   workspace: string;
-  platform: string;
-  account: string;
+  /** 新实例跑的各渠道和登记的账号，按平台 id。 */
+  accounts: Record<string, string>;
 }
 
 /** root 侧建实例的实时进度。finished 之前一直轮询。 */
@@ -1098,8 +1096,7 @@ const INSTANCE_PLAN = {
   prefix: TEXT,
   ports: recordOf(NUMBER),
   workspace: TEXT,
-  platform: TEXT,
-  account: TEXT,
+  accounts: recordOf(TEXT),
 };
 
 /** 工作区建好、已经交给 root 侧接着建，只是回执读不懂时抛 ReceiptUnreadable：照填的实例名盯进度就行。 */
@@ -1107,13 +1104,12 @@ export async function createInstance(
   token: string,
   id: string,
   label: string,
-  platform: string,
-  account: string,
+  accounts: Record<string, string>,
 ): Promise<InstancePlan> {
   const resp = await apiFetch('/instances', {
     method: 'POST',
     token,
-    json: { id, label, platform, account },
+    json: { id, label, accounts },
   });
   const receipt = nameWith(`实例 ${id}`, '已经开始建，可回执');
   return receiptOf(receipt, resp, (body) => shaped(receipt, body, INSTANCE_PLAN));
@@ -1150,6 +1146,70 @@ export interface ShareGroup {
   members: ShareGroupMember[];
   created_at: string;
   created_by: string;
+}
+
+/** 被认成同一个人的一组身份里的一个：模型认他用的别名，和他在哪个平台上。 */
+export interface IdentityMember {
+  alias: string;
+  platform: string;
+  display_name: string;
+}
+
+/** 认成同一个人的几个身份。by 是谁认的：admin 是管理员在控制台关联的，code 是本人用一次性码认的。 */
+export interface IdentityPerson {
+  members: IdentityMember[];
+  linked_at: string;
+  by: string;
+}
+
+/** 能拿来关联的一个身份。linked 为真是已经和别的身份认成一个人了。 */
+export interface IdentityCandidate extends IdentityMember {
+  last_seen: string;
+  linked: boolean;
+}
+
+export interface IdentityOverview {
+  persons: IdentityPerson[];
+  candidates: IdentityCandidate[];
+}
+
+const IDENTITY_MEMBER = { alias: NON_EMPTY_TEXT, platform: NON_EMPTY_TEXT, display_name: TEXT };
+const IDENTITY_PERSON = { linked_at: TEXT, by: TEXT };
+const IDENTITY_CANDIDATE = { ...IDENTITY_MEMBER, last_seen: TEXT, linked: BOOLEAN };
+// 回执是改完才发的：读不懂不等于没改成。
+const IDENTITY_RECEIPT = '身份关联已经改好，可回执';
+
+function readIdentityOverview(what: string, raw: unknown): IdentityOverview {
+  const body = shaped(what, raw, {});
+  return {
+    persons: shapedRows(what, body.persons, IDENTITY_PERSON, 'persons').map((person, index) => ({
+      members: shapedRows(what, person.members, IDENTITY_MEMBER, at(at('persons', index), 'members'))
+        .map(({ alias, platform, display_name }) => ({ alias, platform, display_name })),
+      linked_at: person.linked_at,
+      by: person.by,
+    })),
+    candidates: shapedRows(what, body.candidates, IDENTITY_CANDIDATE, 'candidates')
+      .map(({ alias, platform, display_name, last_seen, linked }) => ({ alias, platform, display_name, last_seen, linked })),
+  };
+}
+
+/** 谁和谁被认成了同一个人，还有哪些身份能拿来关联。 */
+export async function getIdentityLinks(token: string): Promise<IdentityOverview> {
+  const what = '身份关联';
+  const resp = await apiFetch('/identity/links', { token });
+  return readIdentityOverview(what, await jsonOf(what, resp));
+}
+
+/** 把两个身份认成同一个人，返回改完之后的全貌。 */
+export async function linkIdentities(token: string, first: string, second: string): Promise<IdentityOverview> {
+  const resp = await apiFetch('/identity/links', { method: 'POST', token, json: { aliases: [first, second] } });
+  return receiptOf(IDENTITY_RECEIPT, resp, (body) => readIdentityOverview(IDENTITY_RECEIPT, body));
+}
+
+/** 把一个身份从它所在的那组里摘出来，返回改完之后的全貌。 */
+export async function unlinkIdentity(token: string, alias: string): Promise<IdentityOverview> {
+  const resp = await apiFetch(`/identity/links/${encodeURIComponent(alias)}`, { method: 'DELETE', token });
+  return receiptOf(IDENTITY_RECEIPT, resp, (body) => readIdentityOverview(IDENTITY_RECEIPT, body));
 }
 
 /** 本实例能不能用共享配置、在哪个组、各组有谁、加入组时归档过哪几份旧配置。 */
@@ -2472,6 +2532,12 @@ export interface PlatformCapability {
 /** 配置之外、只有 bot 进程知道的事。密钥只报「设没设」，永不回传值。 */
 export interface PlatformRuntimeFacts {
   pid?: number;
+  /** 平台那头给机器人起的名字。只有飞书这样要先问平台自己是谁的渠道才报。 */
+  bot_name?: string;
+  /** 还问不到机器人是谁时的原因，问到了是空串。 */
+  identity_blocker?: string;
+  /** 应用没开的权限 → 少了会怎样。齐了、还没查到都是空的。 */
+  missing_scopes?: Record<string, string>;
   queue_workers_running?: number;
   forward_bridge_running?: boolean;
   forward_bridge_endpoint?: string;
@@ -2681,8 +2747,8 @@ export interface PlatformSummary {
 export interface PlatformCatalog {
   /** 认得的全部平台：认会话键前缀要用全表，迁移过来的历史会话可能出自别的平台。 */
   platforms: PlatformSummary[];
-  /** 本实例在跑的那个平台；旧版后端不给，是 null。 */
-  current: string | null;
+  /** 本实例在跑的渠道，按声明的先后；后端没给时是 null。 */
+  running: string[] | null;
 }
 
 const PLATFORM_SUMMARY = {
@@ -2702,12 +2768,12 @@ const PLATFORM_CHANNEL = { name: NON_EMPTY_TEXT, kind: TEXT, hashed: BOOLEAN };
 export async function getPlatforms(token: string): Promise<PlatformCatalog> {
   const what = '平台清单';
   const resp = await apiFetch('/platforms', { token });
-  const body = shaped(what, await jsonOf(what, resp), { current: optional(nullable(NON_EMPTY_TEXT)) });
+  const body = shaped(what, await jsonOf(what, resp), { running: optional(TEXT_LIST) });
   const platforms = shapedRows(what, body.platforms, PLATFORM_SUMMARY, 'platforms').map((row, index) => ({
     ...row,
     channels: shapedRows(what, row.channels, PLATFORM_CHANNEL, at(at('platforms', index), 'channels')),
   }));
-  return { platforms: platforms as unknown as PlatformSummary[], current: body.current ?? null };
+  return { platforms: platforms as unknown as PlatformSummary[], running: body.running ?? null };
 }
 
 const platformConfigPath = (platformId: string, leaf: string): string =>
@@ -2761,6 +2827,9 @@ const PLATFORM_CAPABILITY = {
 };
 const RUNTIME_FACTS = {
   pid: optional(NUMBER),
+  bot_name: optional(TEXT),
+  identity_blocker: optional(TEXT),
+  missing_scopes: optional(recordOf(TEXT)),
   queue_workers_running: optional(NUMBER),
   forward_bridge_running: optional(BOOLEAN),
   forward_bridge_endpoint: optional(TEXT),

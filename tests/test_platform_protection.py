@@ -548,13 +548,20 @@ class TestPolicyFloor:
 class TestEntrypointWriteRules:
     """入口脚本的默认写规则：不是兜底，管理员能在 policy.yaml 里放宽，但内置默认必须挡住。"""
 
-    def test_the_qq_rule_is_word_for_word_the_hand_written_one(self) -> None:
+    def test_the_built_in_rules_are_word_for_word_the_hand_written_ones(self) -> None:
         # 存量部署的 policy.yaml 不重写，措辞一改就是新旧两份默认对不上。
-        assert _entrypoint_write_rules() == [{
-            "pattern": "bot.py",
-            "decision": "approval_required",
-            "reason": "qq adapter entrypoint changes require approval",
-        }]
+        assert _entrypoint_write_rules() == [
+            {
+                "pattern": "bot.py",
+                "decision": "approval_required",
+                "reason": "qq adapter entrypoint changes require approval",
+            },
+            {
+                "pattern": "feishu_bot.py",
+                "decision": "approval_required",
+                "reason": "feishu adapter entrypoint changes require approval",
+            },
+        ]
 
     def test_the_rules_sit_between_the_config_catch_all_and_the_adapter_sources(self) -> None:
         # 第一个命中的规则赢，挪位置就是另一套判定。

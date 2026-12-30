@@ -80,9 +80,9 @@ describe('独立实例入口', () => {
 
   it('旧管理清单中的非法地址不会使其他管理内容崩溃', () => {
     render(<><InstanceLink path="/i/../broken">控制台</InstanceLink><InstanceSwitch rows={[
-      { id: 'main', label: '主实例', path: '', current: true },
-      { id: 'miaomiao', label: 'miaomiao', path: '/i/miaomiao', current: false },
-      { id: 'bad', label: '坏地址', path: '/i/../broken', current: false },
+      { id: 'main', label: '主实例', path: '', current: true, accounts: {} },
+      { id: 'miaomiao', label: 'miaomiao', path: '/i/miaomiao', current: false, accounts: {} },
+      { id: 'bad', label: '坏地址', path: '/i/../broken', current: false, accounts: {} },
     ]} /><button>其他管理操作</button></>);
     expect(screen.getByText('控制台')).toHaveAttribute('aria-disabled', 'true');
     expect(screen.queryByRole('link')).not.toBeInTheDocument();

@@ -110,6 +110,8 @@ def _provider_catalog_error(status: int, url: str, body: str) -> str:
 from .admin_api import create_admin_router
 from .plugin_api import create_plugin_router
 from .feature_config_api import create_feature_config_router
+from .identity_api import create_identity_router
+from .identity_codes import BindingCodes
 from .platform_accounts import PlatformAccounts, create_legacy_qq_account_router, create_platform_account_router
 from .platform_api import create_platform_router
 from .restart_gate import RestartGate
@@ -1241,7 +1243,7 @@ def create_app(
         if session_id not in st.sessions:
             raise HTTPException(status_code=404, detail="session not found")
 
-        transient = ev.type in {"stream_delta", "stream_end", "tool_call_delta"}
+        transient = ev.type in {"stream_delta", "stream_end", "tool_call_delta", "reply_stream"}
         # [tool-stream 2026-05-19] tool_call_delta 是实时展示事件，不写入 JSONL。
         # 原因：参数片段可能很碎，持久化会膨胀事件日志且与 stream_delta 语义一致。
         # 做法：把它加入 supervisor transient 类型集合。
@@ -2320,6 +2322,7 @@ def create_app(
     app.include_router(create_platform_router(workspace_root=state.workspace_root), prefix="/v1/platforms")
     app.include_router(create_platform_account_router(state, app.state.platform_accounts), prefix="/v1/platforms")
     app.include_router(create_legacy_qq_account_router(state, app.state.platform_accounts))
+    app.include_router(create_identity_router(state, BindingCodes()), prefix="/v1/identity")
     # 路由和打标共用一份：路由写完作废缓存，打标下一轮就看到新值。
     features_config = features_module().new_features_config(state.workspace_root)
     app.include_router(
@@ -2401,13 +2404,11 @@ def create_app(
         if not isinstance(body, dict):
             raise HTTPException(status_code=400, detail="请求体要是对象")
         try:
-            platform, account = provisioning.platform_account_from(body)
             plan = provisioning.plan_instance(
                 st.workspace_root,
                 instance_id=str(body.get("id") or ""),
                 label=str(body.get("label") or ""),
-                platform=platform,
-                account=account,
+                accounts=provisioning.accounts_from(body),
             )
             # 先占清单再触发：并发两个请求时后来的会看见序号已被占，不会分到同一组端口。
             provisioning.scaffold(plan, st.workspace_root)
@@ -2424,7 +2425,7 @@ def create_app(
         return {
             "id": plan.instance_id, "label": plan.label, "idx": plan.idx,
             "prefix": plan.prefix, "ports": plan.ports,
-            "workspace": str(plan.workspace), "platform": plan.platform, "account": plan.account,
+            "workspace": str(plan.workspace), "accounts": dict(plan.accounts),
         }
 
     @app.get("/v1/instances/{instance_id}/progress")

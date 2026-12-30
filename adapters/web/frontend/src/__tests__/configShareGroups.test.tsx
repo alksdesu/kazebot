@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as api from '../api/supervisorClient';
 import { ConfigShareGroups } from '../console/ConfigShareGroups';
 import { useSettingsStore } from '../store/settingsStore';
+import { expandAccountSections, InAccountSections } from './fixtures/accountSections';
 
 vi.mock('../api/supervisorClient', async importOriginal => ({
   ...await importOriginal<typeof import('../api/supervisorClient')>(),
@@ -34,12 +35,14 @@ const change = (patch: Partial<api.ShareGroupChange> = {}): api.ShareGroupChange
 
 const show = async (state: api.ShareGroupOverview) => {
   vi.mocked(api.getShareGroups).mockResolvedValue(state);
-  render(<ConfigShareGroups token={TOKEN} />);
+  render(<ConfigShareGroups token={TOKEN} />, { wrapper: InAccountSections });
   await waitFor(() => expect(screen.queryByText('正在读取共享配置…')).toBeNull());
 };
 
 const rowOf = (name: string): HTMLElement => screen.getByRole('heading', { name, level: 3 }).closest('li')!;
 const nameBox = () => screen.getByRole('textbox', { name: '新共享组名' });
+// 分区头那一行也是按钮，它只管展开收起，不算这一块里的入口。
+const entries = () => screen.getAllByRole('button').filter(node => !node.hasAttribute('aria-expanded'));
 const leaving = () => new Event('beforeunload', { cancelable: true });
 
 const deferred = <T,>() => {
@@ -49,6 +52,7 @@ const deferred = <T,>() => {
 };
 
 beforeEach(() => {
+  expandAccountSections();
   vi.resetAllMocks();
   useSettingsStore.setState({ adminToken: TOKEN, isAuthenticated: true });
   vi.mocked(api.restartEngine).mockResolvedValue({ scheduled: true, target: 'engine' });
@@ -59,13 +63,13 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 describe('共享配置组的几种状态', () => {
   it('读取期间只说一句在读，不摆任何入口', async () => {
     vi.mocked(api.getShareGroups).mockReturnValue(new Promise(() => {}));
-    render(<ConfigShareGroups token={TOKEN} />);
+    render(<ConfigShareGroups token={TOKEN} />, { wrapper: InAccountSections });
 
     expect(screen.getByRole('status')).toHaveTextContent('正在读取共享配置…');
     expect(screen.queryByRole('textbox')).toBeNull();
     // 读取期间只剩刷新那一个入口，而且它自己也灰着。
     expect(screen.getByRole('button', { name: '刷新共享组' })).toBeDisabled();
-    expect(screen.getAllByRole('button')).toHaveLength(1);
+    expect(entries()).toHaveLength(1);
   });
 
   it('后端说这台机器用不了共享配置时，把原因摆出来并收起所有入口', async () => {
@@ -73,7 +77,7 @@ describe('共享配置组的几种状态', () => {
 
     expect(screen.getByText('这台机器的数据根不支持共享配置，升级后端后再试。')).toBeInTheDocument();
     expect(screen.queryByRole('textbox')).toBeNull();
-    expect(screen.getAllByRole('button').map(node => node.textContent)).toEqual(['刷新共享组']);
+    expect(entries().map(node => node.textContent)).toEqual(['刷新共享组']);
     expect(screen.queryByText('还没有共享组。')).toBeNull();
   });
 
@@ -159,7 +163,7 @@ describe('共享配置组的几种状态', () => {
     vi.mocked(api.getShareGroups)
       .mockRejectedValueOnce(new Error('读共享配置组超时'))
       .mockResolvedValue(overview({ groups: [group('alpha')] }));
-    render(<ConfigShareGroups token={TOKEN} />);
+    render(<ConfigShareGroups token={TOKEN} />, { wrapper: InAccountSections });
     expect(await screen.findByRole('alert')).toHaveTextContent('读共享配置组超时');
 
     const refresh = screen.getByRole('button', { name: '刷新共享组' });
@@ -197,7 +201,7 @@ describe('共享配置组的几种状态', () => {
     vi.mocked(api.getShareGroups)
       .mockReturnValueOnce(stale.promise)
       .mockResolvedValue(overview({ current: 'beta', groups: [group('beta', [member('main', '主实例', true)])] }));
-    const view = render(<ConfigShareGroups token="old-token" />);
+    const view = render(<ConfigShareGroups token="old-token" />, { wrapper: InAccountSections });
 
     useSettingsStore.setState({ adminToken: 'new-token' });
     view.rerender(<ConfigShareGroups token="new-token" />);
@@ -210,7 +214,7 @@ describe('共享配置组的几种状态', () => {
 
   it('读取失败时错误摆在 alert 里，不冒充「还没有共享组」', async () => {
     vi.mocked(api.getShareGroups).mockRejectedValue(new Error('读共享配置组超时'));
-    render(<ConfigShareGroups token={TOKEN} />);
+    render(<ConfigShareGroups token={TOKEN} />, { wrapper: InAccountSections });
 
     expect(await screen.findByRole('alert')).toHaveTextContent('读共享配置组超时');
     expect(screen.queryByText('还没有共享组。')).toBeNull();

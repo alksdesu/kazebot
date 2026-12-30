@@ -1,12 +1,15 @@
-"""适配器契约测试的驱动：QQ 和 fakechat 包成同一组操作，契约用例只说平台无关的话。
+"""适配器契约测试的驱动：QQ、飞书和 fakechat 包成同一组操作，契约用例只说平台无关的话。
 
 QQ 走真实的 rule → handler → 排队 → 发送链路，只替换网络边界：NapCat 换成记录发送的假 bot，Clonoth 核心换成记录请求的假 client。
+飞书走真实的事件 → 判定 → 提交 → 发送链路，开放平台的接口换成记录请求的假平台。
 """
 from __future__ import annotations
 
 import asyncio
 import base64
 import hashlib
+import json
+import re
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -14,9 +17,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Awaitable, Iterator, Mapping
 
-import httpx
 import pytest
 
+from _fake_clonoth import FakeClonoth
 from _fake_platform import (
     FAKE_CHAT,
     FAULT_HANG,
@@ -28,11 +31,15 @@ from _fake_platform import (
     ChatUser,
     FakeChatAdapter,
 )
+from _feishu_harness import APP_ID, LOST_REPLY, NO_REPLY, Clonoth, FakeFeishu, Posted, Stage
+from _feishu_harness import configure as configure_feishu
+from _feishu_harness import isolate as isolate_feishu
+from _feishu_harness import message_event, new_adapter
 from _onebot_harness import live_config_module, load_runtime, set_live_config
 from adapters._shared.aliases import AliasBook
 from clonoth_sdk.state import SessionState
-from clonoth_sdk.types import APPROVAL_ALLOWED, APPROVAL_DENIED, ApprovalDecision, InboundResult
-from platforms.builtin import QQ_NAPCAT
+from adapters.feishu.api import HttpFailed
+from platforms.builtin import FEISHU, QQ_NAPCAT
 from platforms.descriptor import CHANNEL_GROUP, CHANNEL_PRIVATE, PlatformDescriptor
 from platforms.registry import register_platform, unregister_platform
 from stickers.collect import LIBRARY_DIR, sticker_root
@@ -53,63 +60,6 @@ class Delivery:
     reply_to: str = ""
     # 随这条发出的图：内容哈希；只给了地址的图记地址。
     images: tuple[str, ...] = ()
-
-
-class FakeClonoth:
-    """假的 Clonoth 核心：记下 inbound 提交、审批决定和功能服务请求，inbound 序号从 1 递增。"""
-
-    def __init__(self) -> None:
-        self.submissions: list[dict[str, Any]] = []
-        self.decisions: list[dict[str, Any]] = []
-        self.feature_requests: list[dict[str, Any]] = []
-        self.approve_result = True
-        self.quiet: dict[str, Any] = {}
-
-    async def submit_inbound(self, **kwargs: Any) -> InboundResult:
-        self.submissions.append(dict(kwargs))
-        seq = len(self.submissions)
-        return InboundResult(session_id=f"session-{seq}", inbound_seq=seq, accepted=True)
-
-    async def approve(self, approval_id: str, *, decision: str, comment: str | None = None) -> bool:
-        self.decisions.append({"approval_id": approval_id, "decision": decision, "comment": comment})
-        return self.approve_result
-
-    async def decide_approval(
-        self,
-        approval_id: str,
-        *,
-        decision: str,
-        comment: str | None = None,
-        approver: Mapping[str, Any] | None = None,
-        grant_minutes: int | None = None,
-        grant_permanent: bool = False,
-    ) -> ApprovalDecision:
-        """带回执的那条提交路径：提交被拒和 approve 返回 False 一样，是一次 HTTP 错误。"""
-        self.decisions.append({
-            "approval_id": approval_id, "decision": decision, "comment": comment,
-            "approver": dict(approver) if approver is not None else None, "grant_minutes": grant_minutes,
-            "grant_permanent": grant_permanent,
-        })
-        if not self.approve_result:
-            url = f"http://clonoth.test/v1/approvals/{approval_id}"
-            raise httpx.HTTPStatusError(
-                "approval submission rejected",
-                request=httpx.Request("POST", url),
-                response=httpx.Response(503, request=httpx.Request("POST", url)),
-            )
-        status = APPROVAL_ALLOWED if decision == "allow" else APPROVAL_DENIED
-        return ApprovalDecision(approval_id=approval_id, decision=decision, status=status)
-
-    async def request_feature(
-        self, method: str, path: str, *, actor: Any = None, body: Any = None, params: Any = None, **kwargs: Any,
-    ) -> Any:
-        self.feature_requests.append({"method": method, "path": path, "actor": actor, "body": body, "params": params})
-        if path == "/v1/community/state":
-            return {"quiet": dict(self.quiet), "settings": {}}
-        return {}
-
-    def requests_to(self, path: str) -> list[dict[str, Any]]:
-        return [request for request in self.feature_requests if request["path"] == path]
 
 
 class _Finished(BaseException):
@@ -237,6 +187,8 @@ class ContractDriver:
     member: str
     room: str
     other_room: str
+    # 平台按调用方给的去重键认重复：回执没回来时带原键重发不会发重，这种失败不必进死信。
+    dedupes_sends = False
     client: FakeClonoth
     session_state: SessionState
     callbacks: Any
@@ -502,12 +454,119 @@ class FakeChatDriver(ContractDriver):
         self.adapter.close()
 
 
-DRIVERS = ("qq", "fakechat")
+_FEISHU_MENTION = re.compile(r'<at user_id="([^"]*)"></at>')
+_FEISHU_FAULTS = {
+    FAULT_REFUSED: lambda: HttpFailed("connection refused", sent=False),
+    FAULT_LOST_ACK: lambda: LOST_REPLY,
+    FAULT_HANG: lambda: NO_REPLY,
+}
+
+
+class FeishuDriver(ContractDriver):
+    platform = FEISHU
+    bot_account = APP_ID
+    admin = "ou_admin01"
+    member = "ou_member02"
+    room = "oc_roommain"
+    other_room = "oc_roomside"
+    dedupes_sends = True
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, workspace: Path) -> None:
+        isolate_feishu(monkeypatch)
+        self.client = Clonoth()
+        self.server = FakeFeishu()
+        # 名字里带着真实 ID：模型看到的显示名也得过一遍匿名。
+        self.server.names.update({user: f"member-{user}" for user in (self.admin, self.member)})
+        self.adapter = new_adapter(workspace, self.server, self.client)
+        configure_feishu(
+            self.adapter,
+            admin_users=[self.admin],
+            allowed_chats=[self.room, self.other_room],
+            enable_reactions=False,
+            reply_to_trigger=True,
+        )
+        self.stage = Stage(self.adapter, self.server, self.client)
+        self.session_state = self.adapter.session_state
+        self.callbacks = self.adapter.callbacks
+
+    async def group_message(
+        self, text: str, *, sender: str, message_id: str, room: str = "", mention_bot: bool = False,
+    ) -> None:
+        await self.stage.receive(message_event(
+            text, sender=sender, chat_id=room or self.room, at_bot=mention_bot, message_id=message_id,
+        ))
+
+    async def private_message(self, text: str, *, sender: str, message_id: str, reply_to: str = "") -> list[str]:
+        before = len(self.server.posted)
+        quoted = {"parent_id": reply_to} if reply_to else {}
+        await self.stage.receive(message_event(text, sender=sender, private=True, message_id=message_id, **quoted))
+        return [
+            self._delivery(posted).text for posted in self.server.posted[before:]
+            if self.server.person_of(posted) == sender
+        ]
+
+    def _delivery(self, posted: Posted) -> Delivery:
+        person = self.server.person_of(posted)
+        text, mentions, images = "", (), ()
+        if posted.msg_type == "post":
+            mentions = tuple(_FEISHU_MENTION.findall(posted.markdown))
+            text = _FEISHU_MENTION.sub("", posted.markdown)
+        elif posted.msg_type == "interactive":
+            # 卡片的内容在卡片实体里，消息本身只带实体的 ID。
+            text = json.dumps(self.server.cards[posted.content["data"]["card_id"]], ensure_ascii=False)
+        elif posted.msg_type == "image":
+            images = (hashlib.sha256(self.server.uploads[posted.content["image_key"]]).hexdigest(),)
+        return Delivery(
+            CHANNEL_PRIVATE if person else CHANNEL_GROUP, person or posted.receive_id, text, posted.message_id,
+            mentions=mentions, reply_to=posted.reply_to, images=images,
+        )
+
+    def delivered(self) -> list[Delivery]:
+        return [self._delivery(posted) for posted in self.server.posted]
+
+    def fail_next_send(self, fault: str) -> None:
+        self.server.faults.append(_FEISHU_FAULTS[fault]())
+
+    def remove_admins(self) -> None:
+        configure_feishu(self.adapter, admin_users=[])
+
+    def offer_reactions(self) -> None:
+        configure_feishu(self.adapter, enable_reactions=True)
+
+    def offer_stickers(self) -> None:
+        configure_feishu(self.adapter, sticker_send_probability=1.0)
+
+    def add_sticker(self, name: str, tags: tuple[str, ...]) -> str:
+        return _put_sticker(self.adapter.sticker_store, self.adapter.settings.workspace, name, tags)
+
+    def sticker_sent_count(self, digest: str) -> int:
+        return self.adapter.sticker_store.get(digest).sent_count
+
+    @property
+    def feature_host(self) -> Any:
+        return self.adapter.features.host
+
+    @property
+    def aliases(self) -> AliasBook:
+        return self.adapter.aliases
+
+    @property
+    def text_limit(self) -> int:
+        # 飞书不在能力声明里写死字数，上限是 output.message_limit。
+        return self.adapter.live.message_limit
+
+    def close(self) -> None:
+        asyncio.run(self.adapter.close())
+
+
+DRIVERS = ("qq", "feishu", "fakechat")
 
 
 def open_driver(name: str, monkeypatch: pytest.MonkeyPatch, workspace: Path) -> ContractDriver:
     if name == "qq":
         return QQDriver(monkeypatch, workspace)
+    if name == "feishu":
+        return FeishuDriver(monkeypatch, workspace)
     if name == "fakechat":
         return FakeChatDriver(workspace)
     raise ValueError(f"unknown contract driver: {name!r}")

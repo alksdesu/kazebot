@@ -119,17 +119,22 @@ const CORE_TABS = [
   { id: 'conversation', label: '会话与接话', icon: 'forum', group: 'bot', order: BOT_TAIL + 1, Page: ConversationSettings },
 ] satisfies SettingsTabDefinition[];
 
-const BOT_TABS: SettingsTabDefinition[] = BOT_PAGES.map((page, index) => ({
-  id: page.id,
-  label: page.label,
-  icon: page.icon,
-  group: 'bot',
-  order: 20 + index,
-  configScope: page.configScope,
-  sections: page.sections,
-  searchSections: page.searchSections,
-  Page: wrapConsolePage(SETTINGS_GROUP_LABELS.bot, page),
-}));
+// 页组件只包一次：页签表跟着平台清单重建，组件换了身份整页就会重新挂载。
+const BOT_PAGE_COMPONENTS = BOT_PAGES.map((page) => wrapConsolePage(SETTINGS_GROUP_LABELS.bot, page));
+
+function botTabs(platforms: readonly PlatformDescriptor[]): SettingsTabDefinition[] {
+  return BOT_PAGES.map((page, index) => ({
+    id: page.id,
+    label: page.label,
+    icon: page.icon,
+    group: 'bot',
+    order: 20 + index,
+    configScope: page.configScope,
+    sections: page.sections,
+    searchSections: page.searchSections?.(platforms),
+    Page: BOT_PAGE_COMPONENTS[index],
+  }));
+}
 
 const MODEL_TABS: SettingsTabDefinition[] = MODEL_PAGES.map((page, index) => ({
   id: page.id,
@@ -155,7 +160,8 @@ function platformTabs(platforms: readonly PlatformDescriptor[]): SettingsTabDefi
   }));
 }
 
-const FIXED_TABS: SettingsTabDefinition[] = [...CORE_TABS, ...BOT_TABS, ...MODEL_TABS];
+/** 不跟平台清单走的那几页。机器人页的搜索分区要看在跑的渠道，这里先按一个都没有登记。 */
+const FIXED_TABS: SettingsTabDefinition[] = [...CORE_TABS, ...botTabs([]), ...MODEL_TABS];
 for (const tab of FIXED_TABS) extensions.builtin('settings', tab.id, tab);
 extensions.provideBuiltins('settings', () => Object.fromEntries(platformTabs(platformRegistryState().running).map((tab) => [tab.id, tab])));
 
@@ -167,11 +173,11 @@ let built: { platforms: readonly PlatformDescriptor[]; revision: number; tabs: S
 
 /** 侧栏、页面宿主、右侧面板共用的页签表。平台组跟着给的平台生成，给的没换就还是同一个数组。
  *
- * 传进来的是要列页的平台，按注册表取时是 running：一个实例只跑一个平台，别的平台的页列出来也没有 bot 在读。 */
+ * 传进来的是要列页的平台，按注册表取时是 running：实例没在跑的平台，页列出来也没有 bot 在读。 */
 export function settingsTabsFor(platforms: readonly PlatformDescriptor[]): SettingsTabDefinition[] {
   const revision = extensions.snapshot();
   if (built?.platforms !== platforms || built.revision !== revision) {
-    const bases = [...FIXED_TABS, ...platformTabs(platforms)];
+    const bases = [...CORE_TABS, ...botTabs(platforms), ...MODEL_TABS, ...platformTabs(platforms)];
     const ids = [...new Set([...bases.map((tab) => tab.id), ...extensions.ids('settings').filter((id) => extensions.hasContribution('settings', id))])];
     built = { platforms, revision, tabs: ids.map((id) => extensions.resolve<SettingsTabDefinition>('settings', id, bases.find((tab) => tab.id === id))!).sort((a, b) => a.order - b.order) };
   }

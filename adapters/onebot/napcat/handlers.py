@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import asyncio
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Mapping
 from nonebot import on_message, on_metaevent, on_notice
 from nonebot.adapters.onebot.v11 import (
     Bot,
@@ -17,8 +17,9 @@ from nonebot.adapters.onebot.v11 import (
     PrivateMessageEvent,
 )
 from nonebot.rule import Rule
+from adapters._shared import approval_receipts, response_policy
 from adapters._shared.approvals import DECISION_ALLOW, parse_reply_decision
-from adapters._shared.echo_policy import EchoEntry, detect_echo, is_echoable_text
+from adapters._shared.echo_policy import is_echoable_text
 from adapters._shared.trigger_policy import BLOCKED_BY_DENSITY, EXPLICIT_SIGNALS, resolve_llm_intent
 from ..echo_rules import QQ_ECHO_RULES
 from ..live_config import live, refresh as refresh_live_config
@@ -85,11 +86,11 @@ async def _handle_community_notice(bot: Bot, event: Event) -> None:
     group_id = int(getattr(event, "group_id", 0) or 0)
     if not permissions._is_group_allowed(group_id):
         return
-    actor = state._adapter.features.target_actor(bot, {"type": "group", "group_id": group_id})
-    await state._adapter.client.request_feature("POST", "/v1/community/notices", actor=actor, body={
-        "notice_type": "group_increase", "member_id": str(getattr(event, "user_id", "")),
-        "timestamp": getattr(event, "time", time.time()), "display_name": identity._event_display_name(event),
-    })
+    await state._adapter.features.member_joined(
+        bot, {"type": "group", "group_id": group_id},
+        member_id=str(getattr(event, "user_id", "")), display_name=identity._event_display_name(event),
+        joined_at=getattr(event, "time", time.time()),
+    )
 
 
 # NapCat 自定义的掉线通知。NoneBot 不认识这个 notice_type，只会给基类事件，字段要自己从额外属性里取。
@@ -170,7 +171,7 @@ async def _record_group_inbound(bot: Bot, event: GroupMessageEvent) -> models.Re
 async def _after_non_trigger_message(bot: Bot, event: GroupMessageEvent, recorded: models.RecordedInbound) -> None:
     """一条记过的群消息最后没有回：轮到复读和表情包接龙。安静期间、回复策略开着时都不做。"""
     metadata = await state._adapter.features.prepare(bot, event)
-    if state._adapter.features.blocked(metadata) or metadata.get("policy", {}).get("settings", {}).get("response_policy_enabled"):
+    if state._adapter.features.blocked(metadata) or response_policy.enabled(metadata):
         return
     await _maybe_echo_group_message(bot, event, recorded.text)
     await emotes._maybe_join_sticker_combat(
@@ -247,16 +248,10 @@ async def _maybe_echo_group_message(bot: Bot, event: GroupMessageEvent, text: st
 
     now = time.time()
     # 匿名成员按各自的匿名身份算人头，不共用占位号。
-    state._adapter.echo_recent[group_id].append(EchoEntry(key, identity._event_sender_key(event), now))
-    last_key, last_at = state._adapter.echo_last.get(group_id, ("", 0.0))
-    if now - last_at < live.echo_cooldown_sec:
-        return
-    hit = detect_echo(
-        state._adapter.echo_recent[group_id],
-        threshold=live.echo_threshold,
+    hit = state._adapter.echoes.heard(
+        group_id, key, identity._event_sender_key(event),
         now=now,
-        max_age_seconds=live.echo_window_sec,
-        already_echoed=last_key,
+        threshold=live.echo_threshold, window_sec=live.echo_window_sec, cooldown_sec=live.echo_cooldown_sec,
     )
     if not hit:
         return
@@ -270,7 +265,7 @@ async def _maybe_echo_group_message(bot: Bot, event: GroupMessageEvent, text: st
         # 跟读失败无所谓，不值得惊动用户，更不该把异常抛回 matcher 链。
         common.logger.debug("echo send failed for group %s", group_id, exc_info=True)
         return
-    state._adapter.echo_last[group_id] = (hit, now)
+    state._adapter.echoes.echoed(group_id, hit, now)
 
 
 # 群文件上传通知记录器。部分 OneBot 实现把普通文件作为 notice 上报，而不是 message file 段。
@@ -373,23 +368,32 @@ async def _check_local_group_send(bot: Bot, event: GroupMessageEvent) -> None:
                                     "_response_purpose": "direct" if metadata.get("direct", True) else "ambient"})
 
 
+def _usable_reactions() -> Mapping[str, str]:
+    return common._REACT_MODEL_EMOJIS if live.enable_reactions else {}
+
+
 def _coordinated_response_action(verdict: IntentVerdict, metadata: Dict[str, Any]) -> str:
-    if not verdict.decided:
-        return "task" if metadata.get("direct") else "ignore"
-    action = getattr(verdict, "action", "reply") if verdict.agreed else "ignore"
-    if action == "ignore" and metadata.get("direct"):
-        return "task"
-    if action == "react" and (not live.enable_reactions or getattr(verdict, "reaction_id", "") not in common._REACT_MODEL_EMOJIS):
-        return "short_reply"
-    return action
+    return response_policy.response_action(
+        verdict, direct=bool(metadata.get("direct")), reactions=_usable_reactions(),
+    )
 
 
 def _response_budget_allows(event: GroupMessageEvent, bot: Bot, metadata: Dict[str, Any], *, direct: bool) -> bool:
-    """社区回复策略的每分钟回应上限。开了在场的群由主动回复密度管着，两道限额不叠。"""
-    if inbound._group_trigger_config(event, bot).presence_active:
-        return True
-    return state._adapter.features.coordinator.allow_response(
-        metadata["actor"]["scope"], metadata["policy"]["settings"], direct=direct,
+    return response_policy.budget_allows(
+        state._adapter.features, metadata,
+        presence_active=inbound._group_trigger_config(event, bot).presence_active, direct=direct,
+    )
+
+
+async def _settle_response(
+    bot: Bot, event: GroupMessageEvent, verdict: IntentVerdict, metadata: Dict[str, Any], *,
+    density_blocked: bool = False,
+) -> str:
+    return await response_policy.settle(
+        state._adapter.features, bot, event, verdict, metadata,
+        reactions=_usable_reactions(),
+        presence_active=inbound._group_trigger_config(event, bot).presence_active,
+        density_blocked=density_blocked,
     )
 
 
@@ -440,22 +444,21 @@ async def _process_group_message(
         metadata["direct"] = metadata.get("direct", False) or pending.platform_updates.get("_response_purpose") == "direct"
         if source not in EXPLICIT_SIGNALS:
             source = pending.platform_updates.get("_trigger_source") or source
-        await state._adapter.features.decision(bot, event, pending.platform_updates.get("_route_hints", {}).get("response_action", "task"), "同一用户正在补充当前请求")
+        await response_policy.continued(
+            state._adapter.features, bot, event, pending.platform_updates.get("_route_hints", {}),
+        )
     direct = direct_interaction or source in EXPLICIT_SIGNALS or bool(metadata.get("direct"))
-    if metadata.get("policy", {}).get("settings", {}).get("response_policy_enabled") and not metadata.get("classified") and not user_text.startswith(("/", "／")):
+    if response_policy.enabled(metadata) and not metadata.get("classified") and not user_text.startswith(("/", "／")):
         verdict = await inbound._judge_llm_intent(bot, event, user_text, source=source)
-        action = _coordinated_response_action(verdict, metadata)
-        if action != "ignore" and not _response_budget_allows(event, bot, metadata, direct=metadata.get("direct", False)):
-            action = "ignore"
-        await state._adapter.features.decision(bot, event, action, verdict.reason)
-        if action == "react" and getattr(verdict, "reaction_id", "") in common._REACT_MODEL_EMOJIS:
+        action = await _settle_response(bot, event, verdict, metadata)
+        if action == response_policy.ACTION_REACT:
             if await outbound_attachments._set_message_react(bot, event, verdict.reaction_id, True):
                 if recorded is None:
                     history._record_group_message(inbound._inbound_facts(bot, event, text=user_text or None))
                 inbound._refund_proactive(group_id, proactive_stamp)
                 await matcher.finish()
-            await state._adapter.features.decision(bot, event, "short_reply", "表态未送达，改为短答")
-        if action == "ignore":
+            await response_policy.reaction_undelivered(state._adapter.features, bot, event)
+        if action == response_policy.ACTION_IGNORE:
             await _settle_declined(bot, event, recorded)
             inbound._refund_proactive(group_id, proactive_stamp)
             await matcher.finish()
@@ -483,6 +486,9 @@ async def _process_group_message(
     private_only_reply = await commands._maybe_handle_private_only_in_group(event=event, user_text=user_text)
     if private_only_reply is not None:
         await finish_local(private_only_reply)
+    binding_reply = await commands._maybe_handle_identity_binding_command(event=event, user_text=user_text)
+    if binding_reply is not None:
+        await finish_local(binding_reply)
     clear_mem_reply = await commands._maybe_handle_clear_group_memory_command(
         bot=bot,
         event=event,
@@ -627,21 +633,16 @@ async def _handle_intent(bot: Bot, event: GroupMessageEvent) -> None:
         presence=state._adapter.trigger_presence, agreed=verdict.agreed, reason=verdict.reason,
     )
     metadata = await state._adapter.features.prepare(bot, event)
-    settings = metadata.get("policy", {}).get("settings", {})
-    if settings.get("response_policy_enabled"):
-        action = _coordinated_response_action(verdict, metadata)
-        # 表态不算开口说话，主动回复满了也照样能贴。
-        if action not in ("ignore", "react") and decision.blocked_by == BLOCKED_BY_DENSITY:
-            action = "ignore"
-        if action != "ignore" and not _response_budget_allows(event, bot, metadata, direct=metadata.get("direct", False)):
-            action = "ignore"
-        await state._adapter.features.decision(bot, event, action, verdict.reason)
-        if action == "react":
+    if response_policy.enabled(metadata):
+        action = await _settle_response(
+            bot, event, verdict, metadata, density_blocked=decision.blocked_by == BLOCKED_BY_DENSITY,
+        )
+        if action == response_policy.ACTION_REACT:
             if await outbound_attachments._set_message_react(bot, event, verdict.reaction_id, True):
                 await _settle_declined(bot, event, recorded)
                 return
-            await state._adapter.features.decision(bot, event, "short_reply", "表态未送达，改为短答")
-        if action == "ignore":
+            await response_policy.reaction_undelivered(state._adapter.features, bot, event)
+        if action == response_policy.ACTION_IGNORE:
             await _settle_declined(bot, event, recorded)
             return
     if not decision.triggered:
@@ -822,10 +823,7 @@ async def _handle_private_agent(bot: Bot, event: PrivateMessageEvent) -> None:
                     grant_permanent=bare_intent.grant_permanent,
                 )
         if pending_count > 0:
-            await _private_matcher.finish(
-                "这条私聊有待审批，但无法安全确定目标。请引用审批卡片回复，"
-                "或发送：/审批 同意 <ID>（后面可以加时长，如 2h）。"
-            )
+            await _private_matcher.finish(approval_receipts.AMBIGUOUS_TARGET_HINT)
 
     # 命令顺序与群侧一致：清记忆 / 死信 / 切模型在私聊里只有名单能用，而名单恒过闸门。
     help_reply = await commands._maybe_handle_help_command(event=event, user_text=user_text)
@@ -850,6 +848,11 @@ async def _handle_private_agent(bot: Bot, event: PrivateMessageEvent) -> None:
     attachments, attachment_errors = await media._collect_qq_attachments(bot, event, stable_conversation_key)
     media._remember_recent_images(stable_conversation_key, event, attachments)
     await state._adapter.features.register_attachments(bot, event, attachments)
+    binding_reply = await commands._maybe_handle_identity_binding_command(
+        event=event, user_text=user_text, conversation_key=stable_conversation_key,
+    )
+    if binding_reply is not None:
+        await _private_matcher.finish(binding_reply)
     dream_reply = await commands._maybe_handle_dream_command(
         event=event, user_text=user_text, conversation_key=stable_conversation_key,
     )

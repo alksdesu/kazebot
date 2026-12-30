@@ -127,13 +127,17 @@ class TestAttachmentFormat:
             {"path": "config/secrets.env"},
             {"path": 42},
             "data/attachments/plain-string.png",
-            {"type": "video", "path": "data/attachments/c.png", "mime_type": "image/png"},
+            {"type": "sticker", "path": "data/attachments/c.png", "mime_type": "image/png"},
+            {"type": "audio", "path": "data/attachments/d.ogg", "mime_type": "audio/ogg"},
+            {"type": "video", "path": "data/attachments/e.mp4"},
         ]
 
         assert batch_item_attachments(raw) == [
             {"type": "image", "path": "data/attachments/a.png", "name": "a.png", "mime_type": "image/png"},
             {"type": "file", "path": "data/notes/b.txt", "name": "b.txt"},
             {"type": "image", "path": "data/attachments/c.png", "name": "c.png", "mime_type": "image/png"},
+            {"type": "audio", "path": "data/attachments/d.ogg", "name": "d.ogg", "mime_type": "audio/ogg"},
+            {"type": "video", "path": "data/attachments/e.mp4", "name": "e.mp4"},
         ]
 
     def test_anything_but_a_list_gives_nothing(self) -> None:

@@ -432,7 +432,7 @@ class TestTheQqAdapter:
         assert presence.is_present(GROUP_ID, now, 90.0) is False
         # 判了要回才记的那笔主动回复退回去：这一轮没开口，不该占额度。
         assert presence.proactive_count(GROUP_ID, now, 300.0) == 0
-        assert platform["_qq_final_reply_sent"] is True
+        assert platform["_final_reply_sent"] is True
 
     def test_the_queue_waiting_on_the_reply_is_released(self, qq) -> None:
         # 不放行的话，开着 wait_for_reply 的队列要白等到超时。

@@ -163,7 +163,7 @@ def test_the_installer_drop_in_narrows_the_main_instance_cleanup() -> None:
     lines = _script_code(INSTALLER)
     dropin = _index(lines, "/etc/systemd/system/kazebot.service.d/10-instances.conf")
     scope = _index(lines, "Environment=CLONOTH_MAINTENANCE_SCOPE=workspace")
-    stickers = _index(lines, "/etc/systemd/system/kazebot-qq.service.d")
+    stickers = _index(lines, "/etc/systemd/system/$adapter.service.d")
 
     assert dropin < scope < stickers
 

@@ -422,7 +422,7 @@ class TestRegistration:
     def test_only_the_coder_ships_with_them(self, tmp_path: Path) -> None:
         coder = load_node(tmp_path, "bootstrap.coder")
         others = [load_node(tmp_path, node_id) for node_id in (
-            "bootstrap.code_reviewer", "qq.orchestrator", "bootstrap.shell_orchestrator",
+            "bootstrap.code_reviewer", "qq.orchestrator", "feishu.orchestrator", "bootstrap.shell_orchestrator",
         )]
 
         assert coder is not None and None not in others

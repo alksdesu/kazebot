@@ -25,7 +25,7 @@ NapCat 镜像要先在本机构建：上游镜像仓库已经没了，QQ 安装�
 6  编前端            npm ci && npm run build，控制台就是配置入口
 7  起 NapCat         本机自建镜像起 docker 容器，设备名 desktop-xxxxxx，反向 WS 指向 127.0.0.1:8080
 8  装 root 侧组件    deploy.sh、宿主清理脚本、账号动作执行器、镜像标签放进 /usr/local/lib/kazebot，归 root
-9  装 systemd        kazebot.service、kazebot-qq.service、宿主清理的 timer
+9  装 systemd        kazebot.service、kazebot-qq.service、宿主清理的 timer；kazebot-feishu.service 放好不启用
 10 启动并验证        health → engine → 8080 监听 → NapCat 通道
 ```
 
@@ -99,13 +99,19 @@ docker logs --tail 100 napcat
 
 ## 之后
 
-**多开**（一台机器最多 9 个实例，一个实例登一个号）：
+**多开**（一台机器最多 9 个实例，一个实例是一个 bot）：
 
 ```bash
 sudo /opt/kazebot/deploy/install_provision.sh <主实例名> <主实例QQ号>
 ```
 
 主实例就是现在这一套，名字自己起：小写字母开头，只含小写字母、数字和下划线，2-32 位。只给一个 QQ 号的老写法照旧能用，实例名就是那个号。跑完之后控制台「账号」页就有「多开实例」了，点两下加一个实例。细节见 [MULTI-ACCOUNT.md](MULTI-ACCOUNT.md)。
+
+**接飞书**：同一个 bot 再接一个飞书渠道，或者单独开一个只接飞书的实例，见 [FEISHU.md](FEISHU.md)。装机时已经把 `kazebot-feishu.service` 放好了，没有启用。
+
+```bash
+sudo /opt/kazebot/deploy/add_channel.sh <实例名> feishu <App ID>
+```
 
 **表情包库**的配置和排障见 [STICKERS.md](STICKERS.md)。
 

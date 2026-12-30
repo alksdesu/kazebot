@@ -2,19 +2,19 @@
 from __future__ import annotations
 
 import logging
-import asyncio
-import re
 import time
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional
 from nonebot import get_bot
 from nonebot.adapters.onebot.v11 import Bot, Event
 from ..config import ENTRY_NODE_ID
-from adapters._shared import capability
+from adapters._shared import capability, progress_notice, response_policy
 from adapters._shared.feature_gateway import TargetConversation
-from adapters._shared.preemption import preempt_candidates
+from adapters._shared.inbound_text import appended as appended_message
+from adapters._shared.inbound_queue import WorkerRules, work_forever, worker_should_exit, yields_to_queued
+from adapters._shared.preemption import preempt_running
 from adapters._shared.trigger_policy import SIGNAL_LLM_INTENT
 from ..live_config import live, pinned as pinned_live_config
-from ..attachment_policy import source_attachments_from_merged
+from adapters._shared.attachment_policy import source_attachments_from_merged
 from ..segments import at_segment_user_ids
 from clonoth_sdk import TriggerInfo
 from platforms.descriptor import CHANNEL_GROUP, CHANNEL_PRIVATE
@@ -39,74 +39,42 @@ async def _try_preempt_running_task(
     guide: Dict[str, Any] | None = None,
 ) -> bool:
     """尝试把 QQ 新消息注入当前会话正在运行的入口任务；guide 是这一轮的输出说明。"""
-    # 先查询当前 session 的入口任务，再用 preempt_task 注入新消息：让同一会话的
-    # 新指令打断并接续旧任务，而不是在已有入口任务运行时并发开新任务。
     if state._adapter.client is None or state._adapter.session_state is None:
         return False
-
-    existing_sid = state._adapter.session_state.get_session_id(conversation_key)
-    if not existing_sid:
-        return False
-
-    try:
-        running_tasks = await state._adapter.client.get_running_tasks(existing_sid)
-    except Exception:
-        common.logger.exception("preempt_v2: get running tasks failed")
-        return False
-
-    def trigger_of(task: Any) -> TriggerInfo | None:
-        source_seq = task.source_inbound_seq or 0
-        return state._adapter.session_state.get_trigger(source_seq) if source_seq else None
 
     def same_sender(trigger: TriggerInfo) -> bool:
         return same_id(
             identity._verified_sender_id(trigger.platform_data.get("event")), identity._verified_sender_id(event),
         )
 
-    for rt, rt_trigger in preempt_candidates(
-        running_tasks,
-        trigger_of=trigger_of,
-        is_dm=is_dm,
-        same_sender=same_sender,
-        route_hints=platform_updates.get("_route_hints") or {},
-    ):
-        rt_src_seq = rt.source_inbound_seq or 0
-        try:
-            preempt_args: Dict[str, Any] = {"message": inbound_text, "attachments": attachments}
-            if get_memory_hints is not None:
-                preempt_args["memory_hints"] = get_memory_hints()
-            if guide is not None:
-                preempt_args["output_guide"] = guide
-            ok = await state._adapter.client.preempt_task(
-                rt.task_id,
-                **preempt_args,
-            )
-        except Exception:
-            common.logger.exception("preempt_v2: preempt task failed")
-            continue
+    taken = await preempt_running(
+        state._adapter.client, state._adapter.session_state, conversation_key,
+        is_dm=is_dm, same_sender=same_sender, route_hints=platform_updates.get("_route_hints") or {},
+        message=inbound_text, attachments=attachments, memory_hints=get_memory_hints, output_guide=guide,
+    )
+    if taken is None:
+        return False
+    rt, rt_trigger = taken
+    existing_sid = state._adapter.session_state.get_session_id(conversation_key)
+    sending._bind_qq_reply_waiter(conversation_key, rt.source_inbound_seq or 0)
 
-        if not ok:
-            continue
+    # 打断不产生新的 inbound_seq：把旧 trigger 的平台对象换成这一条，最终回复才会引用新消息。
+    fresh_platform = dict(platform_updates)
+    fresh_platform["last_typing_time"] = time.time()
+    # 搜索提示和表态的账是被打断那条的，不带给新接进来的这条。
+    progress_notice.reset(rt_trigger.platform_data)
+    rt_trigger.platform_data.pop("_react_done", None)
+    rt_trigger.platform_data.update(fresh_platform)
 
-        sending._bind_qq_reply_waiter(conversation_key, rt_src_seq)
-
-        # 打断不产生新的 inbound_seq：把旧 trigger 的平台对象换成这一条，最终回复才会引用新消息。
-        fresh_platform = dict(platform_updates)
-        fresh_platform["last_typing_time"] = time.time()
-        rt_trigger.platform_data.update(fresh_platform)
-
-        state._adapter.session_targets[existing_sid] = dict(fresh_platform)
-        state._adapter.conversation_bots[conversation_key] = bot
-        await routing._remember_route_state(
-            stable_conversation_key=conversation_key,
-            real_conversation_key=routing._real_conversation_key(conversation_key),
-            session_id=existing_sid,
-            target=fresh_platform,
-        )
-        common.logger.info("preempt_v2: injected into QQ task %s", rt.task_id[:8])
-        return True
-
-    return False
+    state._adapter.session_targets[existing_sid] = dict(fresh_platform)
+    state._adapter.conversation_bots[conversation_key] = bot
+    await routing._remember_route_state(
+        stable_conversation_key=conversation_key,
+        real_conversation_key=routing._real_conversation_key(conversation_key),
+        session_id=existing_sid,
+        target=fresh_platform,
+    )
+    return True
 
 
 async def _submit_or_preempt_inbound(
@@ -277,9 +245,7 @@ def _merge_queued_inbound(existing: models.QueuedInbound, item: models.QueuedInb
     if direct_response and previous_purpose == "ambient":
         # 插话那件并进了正式请求，这一轮是在回人家的话，尾句换回执行指令。
         existing.text = inbound._as_direct_request(existing.text)
-    correction = re.match(r"^(?:更正|纠正|刚才(?:说|写)错|不对[,，]|不是.+[，,])", item.user_text.strip())
-    heading = "同一用户更正此前输入，以这条更正为准；已完成的外部操作不能据此假定已撤销" if correction else "排队期间追加消息"
-    appended = f"【{heading}】\n{item.merge_segment}"
+    appended = appended_message(item.user_text, item.merge_segment)
     existing.merge_text = f"{existing.merge_segment}\n\n{appended}"
     existing.text = f"{existing.text}\n\n{appended}"
     existing.direct_interaction = existing.direct_interaction or item.direct_interaction
@@ -296,8 +262,9 @@ def _merge_queued_inbound(existing: models.QueuedInbound, item: models.QueuedInb
     if source_refs:
         existing.platform_updates.setdefault("_route_hints", {})["source_message_refs"] = source_refs
     hints = existing.platform_updates.setdefault("_route_hints", {})
-    actions = {previous_hints.get("response_action", "reply"), hints.get("response_action", "reply")}
-    hints["response_action"] = "task" if "task" in actions else "reply" if "reply" in actions else "short_reply"
+    hints["response_action"] = response_policy.merged_action(
+        previous_hints.get("response_action", ""), hints.get("response_action", ""),
+    )
     existing.platform_updates["_response_purpose"] = "direct" if direct_response else "ambient"
     hints["delivery_purpose"] = existing.platform_updates["_response_purpose"]
     if previous_stamp is not None and existing.platform_updates.get("_proactive_stamp") != previous_stamp:
@@ -313,19 +280,20 @@ def _purpose_of(item: models.QueuedInbound) -> str:
 
 
 def _yields_to_queued(queued: models.QueuedInbound, incoming: models.QueuedInbound) -> bool:
-    """同会话里已经有正式请求在排队，插话就不再排：等它轮到，正式请求的回复已经把话接过去了。
-
-    合进正式请求也不行：后来那件的引用和来源会盖掉前一件，正式请求的回复就成了在回插话那条。
-    """
-    return _purpose_of(incoming) == "ambient" and _purpose_of(queued) == "direct"
+    return yields_to_queued(_purpose_of(queued), _purpose_of(incoming))
 
 
 def _drop_yielded_inbound(item: models.QueuedInbound) -> None:
-    """让给正式请求的插话：撤销它记下的主动回复，连发暂存里的那几行也删掉，重启后不再恢复。"""
+    """让给正式请求的插话。"""
     common.logger.info(
         "QQ soft trigger dropped: a direct request is already queued in conversation=%s",
         item.real_conversation_key,
     )
+    _discard_queued_inbound(item)
+
+
+def _discard_queued_inbound(item: models.QueuedInbound) -> None:
+    """一件不会再交出去的：撤销它记下的主动回复，连发暂存里的那几行也删掉，重启后不再恢复。"""
     inbound._refund_proactive(item.platform_updates.get("group_id"), item.platform_updates.get("_proactive_stamp"))
     if state._adapter.features.available:
         refs = item.platform_updates.get("_route_hints", {}).get("source_message_refs", [])
@@ -371,24 +339,28 @@ async def _enqueue_or_submit_inbound(item: models.QueuedInbound) -> bool:
                                                _queue_or_submit_ready, _merge_queued_inbound)
 
 
+async def _submit_queued(item: models.QueuedInbound) -> bool:
+    return await _submit_or_preempt_inbound(
+        bot=item.bot,
+        event=item.event,
+        channel=item.channel,
+        real_conversation_key=item.real_conversation_key,
+        stable_conversation_key=item.stable_conversation_key,
+        inbound_text=item.text,
+        user_text=item.user_text,
+        attachments=item.attachments,
+        is_dm=item.is_dm,
+        platform_updates=item.platform_updates,
+        entry_node_id=item.entry_node_id,
+        history_watermark=item.history_watermark,
+        direct_interaction=item.direct_interaction,
+        memory_user_ids=item.memory_user_ids,
+    )
+
+
 async def _queue_or_submit_ready(item: models.QueuedInbound) -> bool:
     if not live.enable_queue:
-        return await _submit_or_preempt_inbound(
-            bot=item.bot,
-            event=item.event,
-            channel=item.channel,
-            real_conversation_key=item.real_conversation_key,
-            stable_conversation_key=item.stable_conversation_key,
-            inbound_text=item.text,
-            user_text=item.user_text,
-            attachments=item.attachments,
-            is_dm=item.is_dm,
-            platform_updates=item.platform_updates,
-            entry_node_id=item.entry_node_id,
-            history_watermark=item.history_watermark,
-            direct_interaction=item.direct_interaction,
-            memory_user_ids=item.memory_user_ids,
-        )
+        return await _submit_queued(item)
 
     message = item.event.get_message() if hasattr(item.event, "get_message") else []
     item.memory_user_ids = tuple(dict.fromkeys((*item.memory_user_ids, *at_segment_user_ids(message))))
@@ -403,68 +375,24 @@ async def _queue_or_submit_ready(item: models.QueuedInbound) -> bool:
 
 
 def _queue_worker_should_exit(worker_index: int) -> bool:
-    """这个 worker 该退了吗。
+    return worker_should_exit(
+        state._adapter.qq_queue, live.queue_workers if live.enable_queue else 0, worker_index,
+    )
 
-    缩容时多出来的那几个立刻退，留下的接着干；整个队列被关掉时最后一批要先把已排队的
-    消息清完再退 —— 关开关不该让排在队里的用户消息无声消失。
-    只作为 qq_queue.take 的退出判定调用：持着队列锁读排队件数才不会过期。
-    """
-    target = live.queue_workers if live.enable_queue else 0
-    if worker_index < target:
-        return False
-    return target > 0 or not state._adapter.qq_queue
+
+def _queue_rules() -> WorkerRules:
+    return WorkerRules(
+        wait_for_reply=live.queue_wait_for_reply, reply_timeout_sec=live.queue_reply_timeout,
+        interval_sec=live.queue_interval,
+    )
 
 
 async def _qq_queue_worker_forever(worker_index: int) -> None:
-    """串行队列 worker。
-
-    退出判定读实时配置而不是钉住的快照：这个 task 活得比任何一条消息都长，钉住就永远
-    看不到运营者刚改的 workers 数量。取到件之后才钉住，处理这一条期间配置不再变。
-    """
-    while True:
-        taken = await state._adapter.qq_queue.take(lambda: _queue_worker_should_exit(worker_index))
-        if taken is None:
-            return
-        _, item = taken
-
-        with pinned_live_config():
-            reply_waiter: models.QueueReplyWaiter | None = None
-            if live.queue_wait_for_reply:
-                reply_waiter = models.QueueReplyWaiter(asyncio.Event())
-                state._adapter.qq_waiting_replies[item.stable_conversation_key] = reply_waiter
-            try:
-                accepted = await _submit_or_preempt_inbound(
-                    bot=item.bot,
-                    event=item.event,
-                    channel=item.channel,
-                    real_conversation_key=item.real_conversation_key,
-                    stable_conversation_key=item.stable_conversation_key,
-                    inbound_text=item.text,
-                    user_text=item.user_text,
-                    attachments=item.attachments,
-                    is_dm=item.is_dm,
-                    platform_updates=item.platform_updates,
-                    entry_node_id=item.entry_node_id,
-                    history_watermark=item.history_watermark,
-                    direct_interaction=item.direct_interaction,
-                    memory_user_ids=item.memory_user_ids,
-                )
-                if accepted and reply_waiter is not None and reply_waiter.inbound_seq > 0:
-                    try:
-                        await asyncio.wait_for(reply_waiter.event.wait(), timeout=live.queue_reply_timeout)
-                    except asyncio.TimeoutError:
-                        common.logger.warning("QQ queue reply wait timed out conversation=%s timeout=%ss", item.real_conversation_key, live.queue_reply_timeout)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                common.logger.exception("failed to process QQ queue item conversation=%s", item.real_conversation_key)
-            finally:
-                if state._adapter.qq_waiting_replies.get(item.stable_conversation_key) is reply_waiter:
-                    state._adapter.qq_waiting_replies.pop(item.stable_conversation_key, None)
-                await state._adapter.qq_queue.release(item.stable_conversation_key)
-            interval = live.queue_interval
-        if interval > 0:
-            await asyncio.sleep(interval)
+    await work_forever(
+        state._adapter.qq_queue, state._adapter.reply_waiters,
+        should_exit=lambda: _queue_worker_should_exit(worker_index),
+        pinned=pinned_live_config, rules=_queue_rules, process=_submit_queued,
+    )
 
 
 def _group_id_from_conversation_key(conversation_key: str) -> Optional[int]:

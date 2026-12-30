@@ -24,6 +24,7 @@ from ..config import (
 )
 from ..live_config import RECONCILED_KEYS, live, state_payload as live_config_state_payload
 from ..emoji_handler import load_bqbs
+from adapters._shared.inbound_queue import reconcile_workers
 from adapters._shared.user_profiles import ProfileFile
 from clonoth_sdk import BotConfig, ClonothClient, EventRouter, SessionState
 from platforms import live as platform_live
@@ -60,19 +61,13 @@ async def _reconcile_queue_workers() -> bool:
     扩容立刻建 task；缩容只叫醒它们，让每个 worker 在自己的安全点退出 —— 直接 cancel
     会打断正在提交的那一条消息。
     """
-    for index, task in list(state._adapter.qq_queue_tasks.items()):
-        if task.done():
-            state._adapter.qq_queue_tasks.pop(index, None)
     target = live.queue_workers if live.enable_queue else 0
-    running = len(state._adapter.qq_queue_tasks)
-    if running == target:
+    running = await reconcile_workers(
+        state._adapter.qq_queue_tasks, state._adapter.qq_queue, target,
+        lambda index: queueing._qq_queue_worker_forever(index),
+    )
+    if running is None:
         return False
-    if running < target:
-        for index in range(target):
-            if index not in state._adapter.qq_queue_tasks:
-                state._adapter.qq_queue_tasks[index] = asyncio.create_task(queueing._qq_queue_worker_forever(index))
-    else:
-        await state._adapter.qq_queue.wake_all()
     common.logger.info(
         "QQ queue reconciled: workers %d -> %d (enabled=%s pending=%d)",
         running, target, live.enable_queue, len(state._adapter.qq_queue),

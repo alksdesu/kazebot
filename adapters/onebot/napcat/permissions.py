@@ -6,7 +6,8 @@ from types import MappingProxyType
 from typing import Any
 from nonebot.adapters.onebot.v11 import Bot, Event, GroupMessageEvent, PrivateMessageEvent
 from platforms.ids import normalize_id
-from adapters._shared import capability
+from adapters._shared import capability, response_policy
+from adapters._shared.live_config import grant_name
 from ..live_config import live, refresh as refresh_live_config
 
 from . import common, identity, inbound, message_text, state
@@ -68,30 +69,28 @@ def _requester(event: Any) -> capability.Requester:
     )
 
 
+def _gate(event: Any) -> capability.Gate:
+    return capability.Gate(_requester(event), _grant_of)
+
+
 def _can(capability_key: str, event: Any) -> bool:
     """这个人有没有这项能力。目标范围另判，见 _target_scope_denied。"""
-    return capability.allows(capability_key, _grant_of(capability_key), _requester(event))
+    return _gate(event).allows(capability_key)
 
 
 def _grant_of(capability_key: str) -> str:
-    return getattr(live, f"grant_{capability_key}")
+    return getattr(live, grant_name(capability_key))
 
 
 def _capability_denial(capability_key: str, event: Any, fallback: str) -> str | None:
-    """没有这项能力时回什么。None = 当作没有这个命令，一个字都不回。
-
-    档位关掉这件事只有名单里的人听得懂，对别人说等于公布这项能力存在。
-    """
-    if _grant_of(capability_key) != capability.OFF:
-        return fallback
-    if not _is_admin_user(identity._verified_sender_id(event)):
+    """没有这项能力时回什么。None = 当作没有这个命令，一个字都不回。"""
+    denial = _gate(event).denial(capability_key, fallback)
+    if denial is None:
         common.logger.info(
             "QQ capability %s is off; staying silent for user=%s",
             capability_key, getattr(event, "user_id", None),
         )
-        return None
-    cap = capability.BY_KEY.get(capability_key)
-    return f"「{cap.name if cap else capability_key}」已在配置里关闭。"
+    return denial
 
 
 def _as_qq_id(value: Any) -> int | None:
@@ -188,7 +187,7 @@ async def _intent_group_rule(bot: Bot, event: Event) -> bool:
     metadata = await state._adapter.features.prepare(bot, event)
     if state._adapter.features.blocked(metadata):
         return False
-    coordinated = metadata.get("policy", {}).get("settings", {}).get("response_policy_enabled", False)
+    coordinated = response_policy.enabled(metadata)
     if not live.llm_intent_enabled and not coordinated:
         return False
     text = await _group_trigger_text(bot, event)

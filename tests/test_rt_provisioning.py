@@ -565,7 +565,7 @@ class TestTheDeviceIsFixedEverywhereAContainerIsMade:
         run = _function(SCRIPT, "napcat_run")
 
         assert '--mac-address "$3"' in run and '--label "$MAC_LABEL=$3"' in run
-        assert 'napcat_run "$image" "$device_name" "$mac" "$napcat_port"' in _function(SCRIPT, "do_create")
+        assert 'napcat_run "$image" "$device_name" "$mac" "$napcat_port"' in _function(SCRIPT, "create_napcat")
 
     def test_pinning_is_never_started_by_a_unit_or_the_console(self) -> None:
         # 重建容器要人盯着 QQ 登录，不给 kazebot 留触发它的路子。
@@ -573,7 +573,7 @@ class TestTheDeviceIsFixedEverywhereAContainerIsMade:
             assert "pin-mac" not in path.read_text(encoding="utf-8"), path.name
 
     def test_the_token_is_no_longer_handed_over_on_a_command_line(self) -> None:
-        create = _function(SCRIPT, "do_create")
+        create = _function(SCRIPT, "create_napcat")
 
         assert 'env_set NAPCAT_WEBUI_TOKEN "$webui_token"' in create
         assert 'ENV_SET_VALUE="$2"' in _function(SCRIPT, "env_set")
@@ -649,16 +649,17 @@ class TestTheInstaller:
         assert "/usr/bin/python3 -c 'import yaml'" in code
         assert "apt-get install -y -qq python3-yaml" in code
 
-    def test_the_main_qq_adapter_gets_the_instances_file(self) -> None:
-        # bot 和 supervisor 按同一个数据根认受信链接：少了它，共享表情包库在 bot 眼里就在工作区外面。
+    def test_the_main_adapters_get_the_instances_file(self) -> None:
+        # 适配进程和 supervisor 按同一个数据根认受信链接：少了它，共享表情包库在适配进程眼里就在工作区外面。
         code = _code(INSTALLER)
-        dropin = next(i for i, line in enumerate(code) if "kazebot-qq.service.d/10-instances.conf" in line)
+        dropin = next(i for i, line in enumerate(code) if "$adapter.service.d/10-instances.conf" in line)
 
+        assert "for adapter in kazebot-qq kazebot-feishu; do" in code[:dropin]
         assert code[dropin + 2] == "Environment=CLONOTH_INSTANCES_FILE=$DATA_ROOT/instances.yaml"
 
 
 class TestTheUnits:
-    @pytest.mark.parametrize("unit", ["kazebot-qq@.service", "kazebot-cleanup@.service"])
+    @pytest.mark.parametrize("unit", ["kazebot-qq@.service", "kazebot-feishu@.service", "kazebot-cleanup@.service"])
     def test_every_process_of_an_instance_shares_one_data_root(self, unit: str) -> None:
         expected = _directive("kazebot@.service", "Environment=CLONOTH_INSTANCES_FILE=")
 

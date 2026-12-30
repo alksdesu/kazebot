@@ -120,7 +120,9 @@ def _code_path_write_rules() -> list[dict[str, str]]:
 
 
 def _compiled_code_path_floor() -> list[tuple[str, "SafetyLevel", str]]:
-    return [(pattern, SafetyLevel.approval_required, reason) for pattern, reason in _CODE_PATH_WRITE_FLOOR]
+    # 入口脚本也在内：policy.yaml 是在某个平台登记之前写下的话，里面没有它入口的规则。
+    rules = (*_code_path_write_rules(), *_entrypoint_write_rules())
+    return [(rule["pattern"], SafetyLevel.approval_required, rule["reason"]) for rule in rules]
 
 
 def _default_policy_dict() -> dict[str, Any]:

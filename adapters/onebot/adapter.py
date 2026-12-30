@@ -8,15 +8,18 @@ import asyncio
 import contextvars
 from collections import OrderedDict, defaultdict, deque
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, DefaultDict, Deque, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, DefaultDict, Deque, Dict, List, Optional
 
 from adapters._shared.active_account import ActiveAccountStore
 from adapters._shared.aliases import AliasBook
 from adapters._shared.approvals import ApprovalBook
 from adapters._shared.conversation_queue import ConversationQueue
+from adapters._shared.echo_policy import EchoBook
 from adapters._shared.history_window import ClearBarriers, HistoryWindows
+from adapters._shared.inbound_queue import ReplyWaiters
+from adapters._shared.memory_hints import StickySubjects
 from adapters._shared.quiet_wait import QuietWaitScheduler
-from adapters._shared.recent_keys import RecentKeys
+from adapters._shared.recent_keys import BucketMap, RecentKeys
 from adapters._shared.sticker_delivery import ConversationLocks
 from adapters._shared.trigger_policy import CooldownState, PresenceState, TriggerDecision
 from adapters._shared.user_profiles import ProfileFile
@@ -40,7 +43,6 @@ from .segments import normalize_message_id
 from .send_contract import OneBotIdempotencyStore
 
 if TYPE_CHECKING:
-    from adapters._shared.echo_policy import EchoEntry
     from adapters._shared.live_config import LiveReader
     from clonoth_sdk import ClonothClient, EventRouter, SessionState
     from stickers.collect import StickerCollector
@@ -52,7 +54,6 @@ if TYPE_CHECKING:
         AcceptedTrigger,
         GroupContentRecord,
         QueuedInbound,
-        QueueReplyWaiter,
         _AttachmentSendLock,
     )
 
@@ -64,28 +65,6 @@ DELIVERY_DEDUPE_MAX_ITEMS = 4096
 # 同一个群文件的消息和上传通知前后脚到，窗口只需盖住这段间隔。
 GROUP_FILE_DEDUPE_WINDOW_SEC = 120.0
 GROUP_FILE_DEDUPE_MAX_ITEMS = 512
-
-
-class BucketMap(OrderedDict):
-    """按会话分桶的进程内缓存：写入即刷新为最新，桶数超上限时淘汰最久未写入的会话。"""
-
-    def __init__(self, factory: Callable[[], Any], max_keys: int) -> None:
-        super().__init__()
-        self._factory = factory
-        self._max_keys = max_keys
-
-    def __missing__(self, key: Any) -> Any:
-        value = self._factory()
-        self[key] = value
-        return value
-
-    def touch(self, key: Any) -> None:
-        # 桶可能因写入前提前 return 而没被创建，move_to_end 对不存在的键会抛 KeyError。
-        if key not in self:
-            return
-        self.move_to_end(key)
-        while len(self) > self._max_keys:
-            self.popitem(last=False)
 
 
 class OneBotAdapter:
@@ -171,14 +150,13 @@ class OneBotAdapter:
 
         # ---- 复读 ----
         # 复读判定只看内容指纹和发言人，不用整条历史：判完就丢，不参与任何送达账本。
-        self.echo_recent: DefaultDict[int, Deque["EchoEntry"]] = defaultdict(lambda: deque(maxlen=12))
-        # 每个群最近跟过的那句，防止人再补一条又凑够数、Bot 一路接力。
-        self.echo_last: Dict[int, tuple[str, float]] = {}
+        self.echoes = EchoBook()
 
         # ---- 排队与发送 ----
         self.qq_queue: ConversationQueue["QueuedInbound"] = ConversationQueue()
-        self.qq_waiting_replies: Dict[str, "QueueReplyWaiter"] = {}
-        self.qq_completed_replies: "OrderedDict[int, None]" = OrderedDict()
+        self.reply_waiters = ReplyWaiters()
+        self.qq_waiting_replies = self.reply_waiters.waiting
+        self.qq_completed_replies = self.reply_waiters.completed
         # 按 worker 下标存而不是列表：下标决定缩容时谁该退，某个 worker 意外退出后
         # 补位也要补回它原来那个空位，否则会出现两个同下标的 worker。
         self.qq_queue_tasks: Dict[int, asyncio.Task] = {}
@@ -217,7 +195,7 @@ class OneBotAdapter:
         self.reply_attachment_cache: Dict[str, Dict[str, Any]] = {}
         self.forward_msg_cache: "OrderedDict[str, tuple[float, List[Dict[str, Any]]]]" = OrderedDict()
         self.event_text_cache: "OrderedDict[tuple[str, ...], str]" = OrderedDict()
-        self.sticky_subjects: "OrderedDict[str, tuple[float, List[str]]]" = OrderedDict()
+        self.sticky_subjects = StickySubjects()
 
         # ---- 匿名映射 ----
         self.aliases = AliasBook(

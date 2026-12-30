@@ -27,7 +27,7 @@ import { useLiveRefresh } from './liveRefresh';
 import { PlatformProvider } from './platformContext';
 import { useConsoleSchema, useSchemaStore } from './schemaStore';
 import { Section, SectionNote } from './Section';
-import { SectionAnchor, useSectionOpenState } from './sectionOpen';
+import { useSectionOpenState } from './sectionOpen';
 import { PartsProvider, useSectionParts, type PageParts } from './sectionParts';
 import { useUnsavedChanges } from '../hooks/useUnsavedChanges';
 
@@ -98,20 +98,19 @@ const SectionEntry = ({ deepLinked, fields, onToggle, open, section }: {
   const Summary = useSectionParts(section.id)?.Summary;
 
   return (
-    <SectionAnchor deepLinked={deepLinked} open={open}>
-      <Section
-        icon={section.icon}
-        id={section.id}
-        onToggle={() => onToggle(section.id)}
-        open={open}
-        pending={pending}
-        summary={Summary ? <Summary /> : null}
-        title={section.label}
-      >
-        <SectionNote>{section.note}</SectionNote>
-        <SchemaFields fields={fields} nodes={section.nodes} sectionId={section.id} />
-      </Section>
-    </SectionAnchor>
+    <Section
+      deepLinked={deepLinked}
+      icon={section.icon}
+      id={section.id}
+      onToggle={() => onToggle(section.id)}
+      open={open}
+      pending={pending}
+      summary={Summary ? <Summary /> : null}
+      title={section.label}
+    >
+      <SectionNote>{section.note}</SectionNote>
+      <SchemaFields fields={fields} nodes={section.nodes} sectionId={section.id} />
+    </Section>
   );
 };
 

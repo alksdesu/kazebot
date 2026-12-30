@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from adapters._shared import capability, outbound
 from adapters._shared.approvals import DECISION_DENY
+from adapters._shared.progress_notice import FINAL_REPLY_SENT, searching
 from ..live_config import live
 from adapters._shared.send_guard import OutboundSendContext, SendContractError, context_from_sources
 from clonoth_sdk import ChildTaskState, MainTaskState, TriggerInfo
@@ -47,7 +48,7 @@ class TangQiuCallbacks:
                 f"send_reply missing target for session={trigger.session_id}"
             )
         # 进度提示靠这个标记闭嘴。设在校验之后：发不出去的回复不该顺带把提示也堵掉。
-        platform_data["_qq_final_reply_sent"] = True
+        platform_data[FINAL_REPLY_SENT] = True
         send_context = delivery_context or context_from_sources(
             trigger=trigger,
             main_state=main_state,
@@ -81,7 +82,7 @@ class TangQiuCallbacks:
         记下的那笔主动回复退回去；队列里等这一轮回复的照常放行，不能干等到超时。
         """
         platform_data = trigger.platform_data
-        platform_data["_qq_final_reply_sent"] = True
+        platform_data[FINAL_REPLY_SENT] = True
         if platform_data.get("type") == "group" and platform_data.get("group_id") is not None:
             inbound._refund_proactive(platform_data["group_id"], platform_data.get("_proactive_stamp"))
         common.logger.info("QQ reply skipped: the task chose not to speak conversation=%s", trigger.conversation_key)
@@ -205,9 +206,7 @@ class TangQiuCallbacks:
         if not bot:
             return
 
-        # 只看最新一条：progress_records 是累积的，用 any() 扫全量的话，搜索工具跑完之后
-        # 那条记录还留着，条件就永远成立 —— 后面明明在跑别的命令，报的还是「还在联网搜索中」。
-        if not state.progress_records or not outbound_attachments._progress_mentions_search(state.progress_records[-1]):
+        if not searching(state.progress_records):
             return
         target = queueing._target_from_platform_data(platform_data) or queueing._target_from_conversation_key(trigger.conversation_key)
         if target:
@@ -365,6 +364,9 @@ class TangQiuCallbacks:
         # 是把摘要里丢掉的近期细节补回来最便宜的办法。clear 则连缓存一起丢。
         if reason != "compact":
             history._purge_conversation_side_state(conversation_key, target)
+            # 还排着没轮到的属于清掉的上下文，不能清完之后又交出去。
+            for queued in await state._adapter.qq_queue.drop(conversation_key):
+                queueing._discard_queued_inbound(queued)
         group_id = target.get("group_id")
         if target.get("type") == "group" and group_id is not None:
             history._reset_group_history_watermark(int(group_id))

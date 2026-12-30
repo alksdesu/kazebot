@@ -16,7 +16,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Mapping
+from typing import Any, Awaitable, Callable, Mapping, MutableMapping
 
 from adapters._shared.outbound import SEGMENT_NATIVE_EMOJI, SEGMENT_STICKER
 from clonoth_sdk.lease import lease_heartbeat
@@ -256,7 +256,7 @@ class TwoPhaseIdempotencyStore:
         self._clock = clock
         self._target_identity = target_identity
         # Keeps each platform's historical event names, e.g. ``<namespace>_dead_letter_expired``.
-        self._log_namespace = log_namespace
+        self.log_namespace = log_namespace
         self._lock = asyncio.Lock()
         self._db = sqlite3.connect(self.path, timeout=30.0, isolation_level=None)
         try:
@@ -345,7 +345,7 @@ class TwoPhaseIdempotencyStore:
         self._db.execute("DELETE FROM message_plans WHERE state='sent' AND cleanup_after<=?", (now,))
         if expired_receipts:
             logger.warning(
-                "%s_message_receipt_repair_expired count=%d", self._log_namespace, expired_receipts,
+                "%s_message_receipt_repair_expired count=%d", self.log_namespace, expired_receipts,
             )
 
     def _prune_locked(self, now: float) -> None:
@@ -390,7 +390,7 @@ class TwoPhaseIdempotencyStore:
             if cursor.rowcount:
                 logger.info(
                     "%s_dead_letter_expired count=%d ttl=%.0f",
-                    self._log_namespace, cursor.rowcount, self.ambiguous_ttl,
+                    self.log_namespace, cursor.rowcount, self.ambiguous_ttl,
                 )
         count = int(self._db.execute("SELECT COUNT(*) FROM claims").fetchone()[0])
         if self.max_items > 0 and count > self.max_items:
@@ -954,3 +954,14 @@ def context_from_sources(
         replay_generation=_integer(merged.get("replay_generation")) or 0,
         force_replay=bool(merged.get("force_replay", False)),
     )
+
+
+def adopt_delivery_context(target: MutableMapping[str, Any], context: Any) -> str:
+    """Stamp the delivery purpose onto a send target; return the message the core asks to quote, if any.
+
+    An ambient purpose always wins; a direct one only fills a target that carries none.
+    """
+    purpose = getattr(context, "purpose", "direct")
+    if purpose == "ambient" or "_response_purpose" not in target:
+        target["_response_purpose"] = purpose
+    return str(getattr(context, "reply_message_id", "") or "")

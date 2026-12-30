@@ -1,27 +1,30 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AccountWorkspaceSlot } from '../console/AccountWorkspace';
+import { AccountWorkspaceSlot } from './accountWorkspaceSlot';
 import { PlatformProvider } from '../console/platformContext';
 import * as api from '../api/supervisorClient';
-import { QQ_NAPCAT, type PlatformDescriptor } from '../platforms/registry';
+import { adoptPlatforms, QQ_NAPCAT, resetPlatforms, type PlatformDescriptor } from '../platforms/registry';
 import { useSettingsStore } from '../store/settingsStore';
 import { useUnsavedChanges } from '../hooks/useUnsavedChanges';
+import { FEISHU } from './consoleSchemaFixture';
+import { quietSharedLayer } from './fixtures/accountReplies';
+import { accountSectionIds, expandAccountSections } from './fixtures/accountSections';
 
 vi.mock('../api/supervisorClient', async importOriginal => ({
   ...await importOriginal<typeof import('../api/supervisorClient')>(),
   getInstances: vi.fn(), getPlatformAccount: vi.fn(), getPlatformLoginQrcode: vi.fn(),
   createInstance: vi.fn(), deleteInstance: vi.fn(), getInstanceProgress: vi.fn(),
   enterPlatformLoginMode: vi.fn(), switchPlatformAccount: vi.fn(), pinPlatformAccount: vi.fn(), getAccountScope: vi.fn(),
-  getShareGroups: vi.fn(),
+  getShareGroups: vi.fn(), getIdentityLinks: vi.fn(), getPlatformState: vi.fn(), getPlatformRaw: vi.fn(),
 }));
 
 const rows: api.ConsoleInstance[] = [
-  { id: 'main', label: '主实例', path: '', current: true, idx: 0, platform: 'qq', account: '1000001' },
-  { id: 'xiaoyu', label: '第二实例', path: '/i/xiaoyu', current: false, idx: 1, platform: 'qq', account: '1000002' },
+  { id: 'main', label: '主实例', path: '', current: true, idx: 0, accounts: { qq: '1000001' } },
+  { id: 'xiaoyu', label: '第二实例', path: '/i/xiaoyu', current: false, idx: 1, accounts: { qq: '1000002' } },
 ];
 const account: api.AccountStatus = { configured: true, reachable: true, is_login: true, online: true, account: '1000001', nick: '当前机器人' };
 const plan = (id: string): api.InstancePlan => ({
-  id, label: '', idx: 2, prefix: `/i/${id}`, ports: {}, workspace: '/synthetic', platform: 'qq', account: '',
+  id, label: '', idx: 2, prefix: `/i/${id}`, ports: {}, workspace: '/synthetic', accounts: { qq: '' },
 });
 const deferred = <T,>() => {
   let resolve!: (value: T) => void;
@@ -31,6 +34,7 @@ const deferred = <T,>() => {
 };
 
 beforeEach(() => {
+  expandAccountSections('qq', 'feishu');
   vi.resetAllMocks();
   useSettingsStore.setState({ adminToken: 'current-token', isAuthenticated: true });
   vi.mocked(api.getInstances).mockResolvedValue(rows);
@@ -42,10 +46,11 @@ beforeEach(() => {
   vi.mocked(api.getShareGroups).mockResolvedValue({
     available: false, reason: '这台机器没开共享配置', current: null, groups: [], archives: [],
   });
+  quietSharedLayer(api);
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('unexpected request')));
   window.history.replaceState(null, '', '/web/?view=settings&tab=qq-account');
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); resetPlatforms(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe('实例管理入口', () => {
   it.each([
@@ -71,13 +76,12 @@ describe('实例管理入口', () => {
     await screen.findByRole('combobox', { name: '切换实例' });
 
     expect(screen.getByText(/要共用配置见下面的「共享配置」/)).toBeInTheDocument();
-    expect(screen.getAllByRole('heading', { level: 2 }).map(node => node.textContent))
-      .toEqual(['多开实例', '共享配置', '机器人账号', '快速切换', '记忆归属']);
+    expect(accountSectionIds()).toEqual(['instances', 'share', 'identity', 'channel-qq']);
   });
 
   it('每行标出实例名和它跑的那个平台加号', async () => {
     vi.mocked(api.getInstances).mockResolvedValue([
-      rows[0], { ...rows[1], platform: 'telegram', account: '777' },
+      rows[0], { ...rows[1], accounts: { telegram: '777' } },
     ]);
     render(<AccountWorkspaceSlot />);
     const list = (await screen.findByRole('heading', { name: '多开实例' })).closest('section')!;
@@ -89,14 +93,42 @@ describe('实例管理入口', () => {
   });
 
   it('建了还没扫码登录的实例也要说它跑哪个平台', async () => {
-    vi.mocked(api.getInstances).mockResolvedValue([rows[0], { ...rows[1], account: '' }]);
+    vi.mocked(api.getInstances).mockResolvedValue([rows[0], { ...rows[1], accounts: { qq: '' } }]);
     render(<AccountWorkspaceSlot />);
     const list = (await screen.findByRole('heading', { name: '多开实例' })).closest('section')!;
     expect(within(list).getByText('QQ · 还没登录')).toBeInTheDocument();
   });
 
-  it('旧版后端不给平台时整行不写 —— 写个牌子说它跑 QQ 可能是错的', async () => {
-    vi.mocked(api.getInstances).mockResolvedValue([{ ...rows[1], platform: undefined, account: undefined }]);
+  it('同时跑几个渠道的实例一个渠道写一段，按声明的先后用顿号隔开', async () => {
+    vi.mocked(api.getInstances).mockResolvedValue([
+      rows[0], { ...rows[1], accounts: { feishu: 'cli_a1', qq: '1000002' } },
+    ]);
+    render(<AccountWorkspaceSlot />);
+    const list = (await screen.findByRole('heading', { name: '多开实例' })).closest('section')!;
+    expect(within(list).getByText('feishu cli_a1、QQ 1000002')).toBeInTheDocument();
+  });
+
+  it('几个渠道里还没登的那个照样写出来', async () => {
+    vi.mocked(api.getInstances).mockResolvedValue([
+      rows[0], { ...rows[1], accounts: { qq: '1000002', feishu: '' } },
+    ]);
+    render(<AccountWorkspaceSlot />);
+    const list = (await screen.findByRole('heading', { name: '多开实例' })).closest('section')!;
+    expect(within(list).getByText('QQ 1000002、feishu · 还没登录')).toBeInTheDocument();
+  });
+
+  it('接的是应用而不是号的渠道，没填的时候不说成没登录', async () => {
+    adoptPlatforms([QQ_NAPCAT, FEISHU], ['qq']);
+    vi.mocked(api.getInstances).mockResolvedValue([
+      rows[0], { ...rows[1], accounts: { qq: '1000002', feishu: '' } },
+    ]);
+    render(<AccountWorkspaceSlot />);
+    const list = (await screen.findByRole('heading', { name: '多开实例' })).closest('section')!;
+    expect(within(list).getByText(`QQ 1000002、${FEISHU.shortName} · 还没填 App ID`)).toBeInTheDocument();
+  });
+
+  it('老后端不给渠道时整行不写 —— 写个牌子说它跑 QQ 可能是错的', async () => {
+    vi.mocked(api.getInstances).mockResolvedValue([{ ...rows[1], accounts: {} }]);
     render(<AccountWorkspaceSlot />);
     const row = (await screen.findByText('xiaoyu')).closest('div')!;
     expect(within(row).queryByText(/QQ/)).toBeNull();
@@ -170,7 +202,7 @@ describe('实例管理入口', () => {
 
   it('快速切换只认账号归属，实例名和号码撞上不算占用', async () => {
     vi.mocked(api.getInstances).mockResolvedValue([
-      rows[0], { id: '1000002', label: '数字名实例', path: '/i/1000002', current: false, idx: 1, platform: 'qq', account: '2000002' },
+      rows[0], { id: '1000002', label: '数字名实例', path: '/i/1000002', current: false, idx: 1, accounts: { qq: '2000002' } },
     ]);
     vi.mocked(api.getPlatformAccount).mockResolvedValue({ ...account, quick_login: [{ account: '1000002', nick: '另一个QQ' }] });
     render(<AccountWorkspaceSlot />);
@@ -265,7 +297,7 @@ describe('实例创建与归档', () => {
     fireEvent.click(create); fireEvent.click(create);
     expect(id).toBeDisabled(); expect(label).toBeDisabled(); expect(number).toBeDisabled();
     expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/^建一个新 bot「xiaoyu2」？/));
-    expect(api.createInstance).toHaveBeenCalledExactlyOnceWith('current-token', 'xiaoyu2', '新实例备注', 'qq', '1000003');
+    expect(api.createInstance).toHaveBeenCalledExactlyOnceWith('current-token', 'xiaoyu2', '新实例备注', { qq: '1000003' });
     await act(async () => pending.reject(new Error('创建失败')));
     expect(screen.getByRole('alert')).toHaveTextContent('创建失败');
     expect(id).toHaveValue('xiaoyu2'); expect(label).toHaveValue('新实例备注'); expect(number).toHaveValue('1000003');
@@ -279,7 +311,7 @@ describe('实例创建与归档', () => {
     await screen.findByRole('combobox', { name: '切换实例' });
     fireEvent.change(screen.getByRole('textbox', { name: '新实例名' }), { target: { value: 'xiaoyu2' } });
     fireEvent.click(screen.getByRole('button', { name: '建实例' }));
-    expect(api.createInstance).toHaveBeenCalledExactlyOnceWith('current-token', 'xiaoyu2', '', 'qq', '');
+    expect(api.createInstance).toHaveBeenCalledExactlyOnceWith('current-token', 'xiaoyu2', '', { qq: '' });
   });
 
   it.each([
@@ -425,6 +457,165 @@ describe('实例创建与归档', () => {
   });
 });
 
+describe('同时接几个渠道的新实例', () => {
+  const mountWithFeishu = async () => {
+    adoptPlatforms([QQ_NAPCAT, FEISHU], ['qq']);
+    render(<AccountWorkspaceSlot />);
+    await screen.findByRole('combobox', { name: '切换实例' });
+  };
+  const nameIt = (id = 'xiaoyu2') => fireEvent.change(screen.getByRole('textbox', { name: '新实例名' }), { target: { value: id } });
+  const toggle = (name: string) => fireEvent.click(screen.getByRole('checkbox', { name }));
+  const build = () => fireEvent.click(screen.getByRole('button', { name: '建实例' }));
+
+  it('这台机器只装着一个平台时不摆渠道选择', async () => {
+    render(<AccountWorkspaceSlot />);
+    await screen.findByRole('combobox', { name: '切换实例' });
+    expect(screen.queryByRole('group', { name: '新实例接哪几个渠道' })).toBeNull();
+  });
+
+  it('装着几个平台时默认照本实例在跑的渠道选，没选的渠道不摆账号栏', async () => {
+    await mountWithFeishu();
+    const picker = screen.getByRole('group', { name: '新实例接哪几个渠道' });
+    expect(within(picker).getByRole('checkbox', { name: 'QQ · NapCat' })).toBeChecked();
+    expect(within(picker).getByRole('checkbox', { name: '飞书' })).not.toBeChecked();
+    expect(screen.getByRole('textbox', { name: '新实例要登录的 QQ 号' })).toBeInTheDocument();
+    expect(screen.queryByRole('textbox', { name: '新实例的飞书应用 App ID' })).toBeNull();
+  });
+
+  it('勾上飞书就多一栏 App ID，各渠道的账号一起交给后端', async () => {
+    vi.mocked(api.createInstance).mockReturnValue(deferred<api.InstancePlan>().promise);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await mountWithFeishu();
+    toggle('飞书');
+    nameIt();
+    fireEvent.change(screen.getByRole('textbox', { name: '新实例的飞书应用 App ID' }), { target: { value: ' cli_a1b2 ' } });
+    build();
+
+    expect(confirm).toHaveBeenCalledWith(
+      '建一个新 bot「xiaoyu2」？\n\n同时接 QQ、飞书这几个渠道。\n会新建 NapCat 容器、systemd 服务和域名路由，约一两分钟。\n'
+      + '建好后要去它自己的控制台扫码登录；把飞书应用的 App Secret 写进它工作区的 .env（FEISHU_APP_SECRET），当前这个实例不受影响。',
+    );
+    expect(api.createInstance).toHaveBeenCalledExactlyOnceWith('current-token', 'xiaoyu2', '', { qq: '', feishu: 'cli_a1b2' });
+  });
+
+  it('只接飞书的新实例不提 NapCat 容器，也不带 QQ 号', async () => {
+    vi.mocked(api.createInstance).mockReturnValue(deferred<api.InstancePlan>().promise);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await mountWithFeishu();
+    toggle('QQ · NapCat');
+    toggle('飞书');
+    nameIt();
+    build();
+
+    expect(confirm).toHaveBeenCalledWith(
+      '建一个新 bot「xiaoyu2」？\n\n会新建 systemd 服务和域名路由，约一两分钟。\n'
+      + '建好后要把飞书应用的 App ID 和 App Secret 写进它工作区的 .env（FEISHU_APP_ID、FEISHU_APP_SECRET），当前这个实例不受影响。',
+    );
+    expect(api.createInstance).toHaveBeenCalledExactlyOnceWith('current-token', 'xiaoyu2', '', { feishu: '' });
+  });
+
+  it('一个渠道都不选时不建，说清原因', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await mountWithFeishu();
+    toggle('QQ · NapCat');
+    nameIt();
+    build();
+
+    expect(screen.getByRole('alert')).toHaveTextContent('至少选一个渠道，新实例才有地方说话。');
+    expect(confirm).not.toHaveBeenCalled();
+    expect(api.createInstance).not.toHaveBeenCalled();
+  });
+
+  it('取消勾选的渠道里填过的账号不跟着交上去', async () => {
+    vi.mocked(api.createInstance).mockReturnValue(deferred<api.InstancePlan>().promise);
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await mountWithFeishu();
+    toggle('飞书');
+    fireEvent.change(screen.getByRole('textbox', { name: '新实例的飞书应用 App ID' }), { target: { value: 'cli_a1b2' } });
+    toggle('飞书');
+    nameIt();
+    build();
+
+    expect(api.createInstance).toHaveBeenCalledExactlyOnceWith('current-token', 'xiaoyu2', '', { qq: '' });
+  });
+
+  it('飞书应用已经归别的实例时拦下来', async () => {
+    vi.mocked(api.getInstances).mockResolvedValue([rows[0], { ...rows[1], accounts: { feishu: 'cli_a1b2' } }]);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await mountWithFeishu();
+    toggle('飞书');
+    nameIt();
+    fireEvent.change(screen.getByRole('textbox', { name: '新实例的飞书应用 App ID' }), { target: { value: 'cli_a1b2' } });
+    build();
+
+    expect(screen.getByRole('alert')).toHaveTextContent('这个飞书应用已经归实例「第二实例」管了，请直接切换到它的控制台。');
+    expect(confirm).not.toHaveBeenCalled();
+    expect(api.createInstance).not.toHaveBeenCalled();
+  });
+
+  it('建好的实例接着飞书时交代还差哪一步', async () => {
+    vi.mocked(api.createInstance).mockResolvedValue({ ...plan('xiaoyu2'), accounts: { qq: '1000003', feishu: 'cli_a1b2' } });
+    vi.mocked(api.getInstanceProgress).mockResolvedValue({ id: 'xiaoyu2', lines: ['建好了'], finished: true, ok: true, detail: '' });
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await mountWithFeishu();
+    toggle('飞书');
+    nameIt();
+    vi.useFakeTimers();
+    await act(async () => build());
+    await act(async () => vi.advanceTimersByTimeAsync(2500));
+
+    expect(screen.getByText(
+      '实例已建立，请去它自己的控制台扫码登录 1000003；把飞书应用的 App Secret 写进它工作区的 .env（FEISHU_APP_SECRET）。',
+    )).toBeInTheDocument();
+  });
+
+  it('建好之后清单里登记的渠道比建的时候填的更准', async () => {
+    vi.mocked(api.createInstance).mockResolvedValue(plan('xiaoyu2'));
+    vi.mocked(api.getInstanceProgress).mockResolvedValue({ id: 'xiaoyu2', lines: ['建好了'], finished: true, ok: true, detail: '' });
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await mountWithFeishu();
+    nameIt();
+    vi.mocked(api.getInstances).mockResolvedValue([
+      ...rows, { id: 'xiaoyu2', label: 'xiaoyu2', path: '/i/xiaoyu2', current: false, idx: 2, accounts: { feishu: '' } },
+    ]);
+    vi.useFakeTimers();
+    await act(async () => build());
+    await act(async () => vi.advanceTimersByTimeAsync(2500));
+
+    expect(screen.getByText(
+      '实例已建立，请把飞书应用的 App ID 和 App Secret 写进它工作区的 .env（FEISHU_APP_ID、FEISHU_APP_SECRET）。',
+    )).toBeInTheDocument();
+  });
+
+  it.each([
+    ['接着 QQ 的', { qq: '1000002' }, '它的进程会停掉，NapCat 容器会被移除，工作区和聊天记录改名归档'],
+    ['只接飞书的', { feishu: 'cli_a1b2' }, '它的进程会停掉，工作区和聊天记录改名归档'],
+    // 老后端不登记渠道，只能当它和本实例接的一样。
+    ['没登记渠道的', {}, '它的进程会停掉，NapCat 容器会被移除，工作区和聊天记录改名归档'],
+  ])('归档%s实例时照它的渠道说要移除什么', async (_label, accounts, sentence) => {
+    vi.mocked(api.getInstances).mockResolvedValue([rows[0], { ...rows[1], accounts }]);
+    const prompt = vi.spyOn(window, 'prompt').mockReturnValue(null);
+    await mountWithFeishu();
+    fireEvent.click(screen.getByRole('button', { name: '停用并归档' }));
+
+    expect(prompt).toHaveBeenCalledWith(expect.stringContaining(sentence));
+  });
+
+  it('本实例只接飞书时装机命令不带账号参数，新实例默认也接飞书', async () => {
+    vi.mocked(api.getInstances).mockResolvedValue([]);
+    const view = render(<PlatformProvider platform={FEISHU}><AccountWorkspaceSlot /></PlatformProvider>);
+    expect(await screen.findByText('sudo deploy/install_provision.sh <主实例名>')).toBeInTheDocument();
+
+    view.unmount();
+    vi.mocked(api.getInstances).mockResolvedValue(rows);
+    render(<PlatformProvider platform={FEISHU}><AccountWorkspaceSlot /></PlatformProvider>);
+    await screen.findByRole('combobox', { name: '切换实例' });
+    expect(screen.getByRole('checkbox', { name: '飞书' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'QQ · NapCat' })).not.toBeChecked();
+    expect(screen.getByText('飞书应用的 App ID')).toBeInTheDocument();
+  });
+});
+
 describe('账号操作请求归属', () => {
   it('旧登录轮询迟到时不能替新凭据固定自动登录账号', async () => {
     const pending = deferred<api.AccountStatus>();
@@ -468,8 +659,10 @@ describe('汉字名平台的账号文案', () => {
     id: 'wechat',
     displayName: '微信',
     shortName: '微信',
+    idShape: 'string',
     channels: [{ name: 'wechat_group', kind: 'group', hashed: true }],
     hasConfig: true,
+    hooks: [],
     entrypoints: ['wechat_bot.py'],
     connectionPeer: '微信网关',
     connectionHint: '检查登录状态与出网代理',
@@ -496,7 +689,7 @@ describe('汉字名平台的账号文案', () => {
 
   it('账号已经归别的实例时那句也不多空格', async () => {
     vi.mocked(api.getInstances).mockResolvedValue([
-      { ...rows[0], platform: 'wechat', account: '1000001' }, { ...rows[1], platform: 'wechat', account: '1000002' },
+      { ...rows[0], accounts: { wechat: '1000001' } }, { ...rows[1], accounts: { wechat: '1000002' } },
     ]);
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     renderFor(WECHAT);

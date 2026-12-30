@@ -15,7 +15,7 @@ if str(_ROOT) not in sys.path:
 
 from adapters._shared.outbound import planned_stickers, sticker_segment  # noqa: E402
 from adapters._shared.send_guard import SendContractError, TwoPhaseIdempotencyStore  # noqa: E402
-from adapters._shared.sticker_delivery import ConversationLocks, StickerDelivery  # noqa: E402
+from adapters._shared.sticker_delivery import ConversationLocks, StickerDelivery, settle_forever  # noqa: E402
 from stickers.store import CAPTION_DONE, STATE_LIBRARY, Sticker, StickerStore  # noqa: E402
 
 _CONV = "chat_room:5f3c2a108d4e4b7a9c210e6f"
@@ -252,3 +252,29 @@ class TestConversationLocks:
         asyncio.run(scenario())
 
         assert len(locks) == 0
+
+
+async def _rounds_within(turns: int, *, interval: float) -> int:
+    """让补报回执的循环跑上事件循环的这么多拍，数它补了几轮。"""
+    rounds = 0
+
+    async def settle() -> bool:
+        nonlocal rounds
+        rounds += 1
+        return False
+
+    task = asyncio.ensure_future(settle_forever(settle, interval=interval))
+    for _ in range(turns):
+        await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    return rounds
+
+
+class TestCatchingUpOnReceipts:
+    def test_the_backlog_is_worked_on_again_and_again(self) -> None:
+        # 没人发表情包的时候没有别的地方会去记积压的回执。
+        assert asyncio.run(_rounds_within(20, interval=0)) > 1
+
+    def test_it_rests_between_rounds(self) -> None:
+        assert asyncio.run(_rounds_within(20, interval=3600)) == 1

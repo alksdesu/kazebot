@@ -241,23 +241,26 @@ def test_fleet_status_uses_the_live_convention_and_applied_fingerprint(tmp_path)
     assert (status["adapter_online"], status["connected"], status["config_applied"]) == (False, False, False)
 
 
-def test_status_lists_only_the_platform_this_instance_runs(tmp_path, monkeypatch):
+def test_status_lists_only_the_platforms_this_instance_runs(tmp_path, monkeypatch):
     # 别的平台注册着不等于这台在跑它，列出来只会让人以为它掉线了。
     register_platform(PLAIN)
     try:
         rows = service(tmp_path).status()["platforms"]
         monkeypatch.setenv(PLATFORM_ENV, PLAIN.id)
         switched = service(tmp_path).status()["platforms"]
+        monkeypatch.setenv(PLATFORM_ENV, f"{PLAIN.id},qq")
+        both = service(tmp_path).status()["platforms"]
     finally:
         unregister_platform(PLAIN.id)
     assert [row["id"] for row in rows] == ["qq"]
     assert [row["id"] for row in switched] == ["plainchat"]
+    assert [row["id"] for row in both] == ["plainchat", "qq"]
     assert switched[0]["published"] is False and switched[0]["config_applied"] is None
     assert switched[0]["config_from_file"] is None
 
 
 def test_a_platform_that_never_published_is_a_failure(tmp_path):
-    # 一个实例只跑这一个平台，它从没公布过状态就是 bot 没起来或连不上，不是「本来就不跑」。
+    # 声明了要跑的渠道从没公布过状态，就是 bot 没起来或连不上，不是「本来就不跑」。
     report = asyncio.run(service(tmp_path).diagnose())
     found = check(report, "QQ · NapCat 适配进程")
     assert found["status"] == "failed"
@@ -267,7 +270,7 @@ def test_a_platform_that_never_published_is_a_failure(tmp_path):
 
 
 def test_another_platform_left_behind_state_is_not_diagnosed(tmp_path, monkeypatch):
-    # 换过平台的实例盘上还留着旧平台的快照，算进来就成了「两个适配进程」。
+    # 撤掉过渠道的实例盘上还留着那个平台的快照，算进来就多出一个没人在跑的适配进程。
     publish(tmp_path, published_at=time.time(), connected=True)
     register_platform(PLAIN)
     try:
@@ -277,6 +280,18 @@ def test_another_platform_left_behind_state_is_not_diagnosed(tmp_path, monkeypat
         unregister_platform(PLAIN.id)
     assert check(report, "Plain 适配进程")["status"] == "failed"
     assert not any(item["name"].startswith("QQ · NapCat") for item in report["checks"])
+
+
+def test_every_channel_this_instance_runs_is_diagnosed(tmp_path, monkeypatch):
+    publish(tmp_path, published_at=time.time(), connected=True)
+    register_platform(PLAIN)
+    try:
+        monkeypatch.setenv(PLATFORM_ENV, f"qq,{PLAIN.id}")
+        report = asyncio.run(service(tmp_path).diagnose())
+    finally:
+        unregister_platform(PLAIN.id)
+    assert check(report, "QQ · NapCat 适配进程")["status"] == "passed"
+    assert check(report, "Plain 适配进程")["status"] == "failed"
 
 
 def test_a_silent_adapter_fails_and_its_connection_is_not_judged(tmp_path):

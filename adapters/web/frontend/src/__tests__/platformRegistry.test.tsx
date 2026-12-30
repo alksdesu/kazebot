@@ -10,7 +10,6 @@ import {
   adoptPlatforms,
   connectionPeerName,
   conversationKindForScope,
-  currentPlatformId,
   entrypointNote,
   isConversationScope,
   looksLikeScopeKey,
@@ -27,11 +26,13 @@ const TELEGRAM: PlatformDescriptor = {
   id: 'telegram',
   displayName: 'Telegram',
   shortName: 'TG',
+  idShape: 'string',
   channels: [
     { name: 'tg_group', kind: 'group', hashed: true },
     { name: 'tg_private', kind: 'private', hashed: true },
   ],
   hasConfig: true,
+  hooks: [],
   entrypoints: ['telegram_bot.py'],
   connectionPeer: 'Telegram Bot API',
   connectionHint: '检查 bot token 与出网代理',
@@ -74,56 +75,70 @@ describe('平台注册表', () => {
   });
 });
 
-describe('本实例在跑的平台', () => {
+describe('本实例在跑的渠道', () => {
   afterEach(resetPlatforms);
 
   it('后端说了跑哪个，要列页的就只有它，认会话键的还是整张清单', () => {
-    adoptPlatforms([QQ_NAPCAT, TELEGRAM], 'telegram');
+    adoptPlatforms([QQ_NAPCAT, TELEGRAM], ['telegram']);
 
-    expect(currentPlatformId()).toBe('telegram');
+    expect(platformRegistryState().runningIds).toEqual(['telegram']);
     expect(platformRegistryState().running).toEqual([TELEGRAM]);
     expect(platformRegistryState().platforms).toEqual([QQ_NAPCAT, TELEGRAM]);
     // 迁移过来的历史会话出自别的平台，前缀照样要认得出。
     expect(conversationKindForScope('qq_group:abc')).toBe('group');
   });
 
-  it('后端不说跑哪个时照旧全列 —— 旧版后端没有这个字段', () => {
+  it('同时跑几个渠道时按后端声明的先后列，不按清单里的先后', () => {
+    adoptPlatforms([QQ_NAPCAT, TELEGRAM], ['telegram', 'qq']);
+
+    expect(platformRegistryState().runningIds).toEqual(['telegram', 'qq']);
+    expect(platformRegistryState().running).toEqual([TELEGRAM, QQ_NAPCAT]);
+  });
+
+  it('声明里清单不认得的那个跳过，认得的照列', () => {
+    adoptPlatforms([QQ_NAPCAT, TELEGRAM], ['nowhere', 'telegram']);
+
+    expect(platformRegistryState().runningIds).toEqual(['nowhere', 'telegram']);
+    expect(platformRegistryState().running).toEqual([TELEGRAM]);
+  });
+
+  it('后端不说跑哪个时照旧全列', () => {
     adoptPlatforms([QQ_NAPCAT, TELEGRAM]);
 
-    expect(currentPlatformId()).toBeNull();
+    expect(platformRegistryState().runningIds).toBeNull();
     expect(platformRegistryState().running).toEqual([QQ_NAPCAT, TELEGRAM]);
   });
 
-  it('后端说的平台不在它自己给的清单里时，宁可多列也不能一页不剩', () => {
-    adoptPlatforms([QQ_NAPCAT, TELEGRAM], 'nowhere');
+  it('后端说的平台一个都不在它自己给的清单里时，宁可多列也不能一页不剩', () => {
+    adoptPlatforms([QQ_NAPCAT, TELEGRAM], ['nowhere', 'elsewhere']);
 
-    expect(currentPlatformId()).toBe('nowhere');
+    expect(platformRegistryState().runningIds).toEqual(['nowhere', 'elsewhere']);
     expect(platformRegistryState().running).toEqual([QQ_NAPCAT, TELEGRAM]);
   });
 
   it('清单没到之前不知道跑哪个，reset 之后也回到不知道', () => {
-    expect(currentPlatformId()).toBeNull();
+    expect(platformRegistryState().runningIds).toBeNull();
     expect(platformRegistryState().running).toEqual([QQ_NAPCAT]);
 
-    adoptPlatforms([QQ_NAPCAT, TELEGRAM], 'telegram');
+    adoptPlatforms([QQ_NAPCAT, TELEGRAM], ['telegram']);
     resetPlatforms();
 
-    expect(currentPlatformId()).toBeNull();
+    expect(platformRegistryState().runningIds).toBeNull();
     expect(platformRegistryState().running).toEqual([QQ_NAPCAT]);
   });
 
   it('清单拿不到时只是不用再等，跑哪个还是不知道', () => {
     settlePlatforms();
 
-    expect(currentPlatformId()).toBeNull();
+    expect(platformRegistryState().runningIds).toBeNull();
     expect(platformRegistryState().running).toEqual([QQ_NAPCAT]);
     expect(platformRegistryState().settled).toBe(true);
   });
 
-  it('空清单不换内置那份，也不认后端顺带说的那个 current', () => {
-    adoptPlatforms([], 'telegram');
+  it('空清单不换内置那份，也不认后端顺带说的那几个在跑的', () => {
+    adoptPlatforms([], ['telegram']);
 
-    expect(currentPlatformId()).toBeNull();
+    expect(platformRegistryState().runningIds).toBeNull();
     expect(platformRegistryState().platforms).toEqual([QQ_NAPCAT]);
   });
 
@@ -139,11 +154,11 @@ describe('本实例在跑的平台', () => {
 
   it('读成过的清单接着用，之后哪一次没读到都不算退回内置；reset 清掉原因', () => {
     settlePlatforms('500 注册表挂了');
-    adoptPlatforms([QQ_NAPCAT, TELEGRAM], 'telegram');
+    adoptPlatforms([QQ_NAPCAT, TELEGRAM], ['telegram']);
     expect(platformRegistryState().error).toBe('');
 
     settlePlatforms('503 网关断了');
-    expect(platformRegistryState()).toMatchObject({ error: '', current: 'telegram' });
+    expect(platformRegistryState()).toMatchObject({ error: '', runningIds: ['telegram'] });
     expect(platformRegistryState().platforms).toEqual([QQ_NAPCAT, TELEGRAM]);
 
     resetPlatforms();

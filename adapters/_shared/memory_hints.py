@@ -5,7 +5,12 @@
 from __future__ import annotations
 
 import re
+import time
+from collections import OrderedDict
 from typing import Any, Callable, Iterable
+
+from platforms.descriptor import CHANNEL_PRIVATE
+from platforms.registry import conversation_channel
 
 # 别名由匿名化计数器产生：User + 字母编码（UserA / UserZ / UserAA / UserAF…）。
 # 不能用 \b 划边界 —— 中文也是 \w，「他说UserAF很好」里 \b 不成立会漏掉。
@@ -17,6 +22,22 @@ _MIN_DISPLAY_NAME_LEN = 2
 
 # 占位别名不对应任何一个人，进了 subjects 会让 engine 去建一份公共档案。
 _PLACEHOLDER_ALIASES = frozenset({"UserUnknown", "AnonUnknown"})
+_ANONYMOUS_PREFIX = "Anon"
+STICKY_TTL_SEC = 300.0
+_STICKY_MAX_CONVERSATIONS = 512
+
+
+def enrollable_alias(alias: Any) -> bool:
+    """这个别名能不能建档。匿名身份核验不了又按天轮换，建档等于把不同人的记忆混进同一份档案。"""
+    text = str(alias or "").strip()
+    return bool(text) and text not in _PLACEHOLDER_ALIASES and not text.startswith(_ANONYMOUS_PREFIX)
+
+
+def private_conversation_key(conversation_key: Any) -> str:
+    """私聊的会话键原样给回，群聊和认不出的给空串。建档时只有私聊才登记「这个人和 bot 私聊的记忆在哪」。"""
+    key = str(conversation_key or "").strip()
+    found = conversation_channel(key)
+    return key if found is not None and found[1].kind == CHANNEL_PRIVATE else ""
 
 
 def aliases_in_text(text: str) -> list[str]:
@@ -99,3 +120,29 @@ def collect_subjects(
         ):
             _add(alias)
     return subjects
+
+
+class StickySubjects:
+    """上一轮涉及的人顺延到下一轮。
+
+    「@张三」的下一轮通常是「他电话多少」，那句里没有任何别名，只看当前这句会整轮召回不到。
+    存回去的始终是本轮实际出现的人，不含顺延来的：否则谁进来一次就永久驻留。
+    """
+
+    def __init__(self) -> None:
+        self._seen: OrderedDict[str, tuple[float, list[str]]] = OrderedDict()
+
+    def carry(self, conversation_key: str, subjects: list[str]) -> list[str]:
+        """记下本轮的人，返回本轮连同上一轮顺延下来的。"""
+        now = time.monotonic()
+        previous_at, previous = self._seen.get(conversation_key, (0.0, []))
+        self._seen[conversation_key] = (now, list(subjects))
+        self._seen.move_to_end(conversation_key)
+        while len(self._seen) > _STICKY_MAX_CONVERSATIONS:
+            self._seen.popitem(last=False)
+        if now - previous_at > STICKY_TTL_SEC:
+            return list(subjects)
+        return [*subjects, *(alias for alias in previous if alias not in subjects)]
+
+    def forget(self, conversation_key: str) -> None:
+        self._seen.pop(conversation_key, None)

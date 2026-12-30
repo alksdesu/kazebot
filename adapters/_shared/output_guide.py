@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Mapping, Optional, Sequence
 
-from adapters._shared import outbound
+from adapters._shared import outbound, reply_charts
+from engine.todo_list import TODO_TOOL_NAME
 from platforms.descriptor import PlatformDescriptor
 
 GUIDE_VERSION = 1
@@ -15,6 +17,17 @@ SECTION_SPLIT = "split"
 SECTION_REACTIONS = "reactions"
 SECTION_NATIVE_EMOJI = "native_emoji"
 SECTION_STICKERS = "stickers"
+SECTION_CHARTS = "charts"
+SECTION_TASK_STEPS = "task_steps"
+
+_CHART_KIND_NAMES: Mapping[str, str] = MappingProxyType({
+    reply_charts.KIND_LINE: "折线", reply_charts.KIND_AREA: "面积", reply_charts.KIND_BAR: "柱状",
+    reply_charts.KIND_PIE: "饼图", reply_charts.KIND_RING: "环图",
+})
+_CHART_EXAMPLE = (
+    '{"type": "bar", "title": "季度营收（万元）", "labels": ["Q1", "Q2", "Q3"], '
+    '"series": [{"name": "去年", "values": [120, 150, 90]}, {"name": "今年", "values": [140, 180, 130]}]}'
+)
 
 
 @dataclass(frozen=True)
@@ -109,3 +122,29 @@ def sticker_section(platform: PlatformDescriptor, entries: Sequence[str]) -> Opt
         # 名单外的词也能用：想表达的情绪未必对得上某张图的名字，但多半对得上它的某个标签。
         "名单里挑不出想要的，也可以直接写想表达的情绪，比如 [表情:无语]，会去标签里找。",
     ]), volatile=True)
+
+
+def chart_section(platform: PlatformDescriptor, *, per_reply: int) -> GuideSection:
+    """图表的写法，渠道画得出图表、开关也开着时才给。per_reply 是一条回复最多画几张，和发送端用同一个数。"""
+    kinds = "、".join(f"{kind}（{_CHART_KIND_NAMES[kind]}）" for kind in reply_charts.KINDS)
+    return GuideSection(SECTION_CHARTS, "\n".join([
+        f"【{platform.short_name}图表】",
+        "要给用户看一组数据的走势、对比或占比时，在回复正文里写一个 chart 代码块，平台会把它画成图表，代码本身不显示：",
+        "```chart",
+        _CHART_EXAMPLE,
+        "```",
+        f"type 取 {kinds}。labels 是横轴上或各扇区的名字，最多 {reply_charts.LABELS_MAX} 个；"
+        f"series 最多 {reply_charts.SERIES_MAX} 组，每组的 values 是和 labels 一一对应的数字。饼图和环图只能有一组数，不能有负数。",
+        f"代码块里只放这一个 JSON 对象，说明文字写在代码块外面；一条回复最多 {per_reply} 张图。",
+        "只有两三个数时直接说就行，不用画图。数字必须是查到的或算出来的，不能编。",
+    ]))
+
+
+def task_steps_section(platform: PlatformDescriptor) -> GuideSection:
+    """多步的活让模型列步骤，渠道会把这份清单显示给用户看时才给。"""
+    return GuideSection(SECTION_TASK_STEPS, "\n".join([
+        f"【{platform.short_name}任务进度】",
+        f"要好几步才做得完的活（查几处资料再整理、改代码、逐项核对），开工先用 {TODO_TOOL_NAME} 列出步骤，"
+        "开始做一步标 in_progress，做完立刻标 completed。",
+        "用户在一张卡片上实时看着这份清单：每一步写成他看得懂的一句话，别写内部工具名。一两句话能答的不用列。",
+    ]))

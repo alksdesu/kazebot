@@ -1,7 +1,7 @@
 // 平台链路的实况：适配进程活没活、它和平台那头通没通。断一段 bot 就不说话。
 import { connectionPeerName } from '../platforms/registry';
 import { Block, List, Pip, Row } from './components';
-import { useConsoleStore, useLinkFacts, useRuntime } from './consoleStore';
+import { useAdapterProcess, useLinkFacts, useRuntime } from './consoleStore';
 import { nameWith } from './format';
 import { usePlatform } from './platformContext';
 
@@ -15,12 +15,12 @@ const Link = ({ name, state, detail }: { name: string; state: string; detail: st
 
 export const ConnectionCard = () => {
   const platform = usePlatform();
-  const live = useConsoleStore((state) => state.live);
+  const process = useAdapterProcess();
   const runtime = useRuntime();
   const link = useLinkFacts();
 
-  const botAlive = Boolean(live?.published && !live.stale);
-  const botState = botAlive ? '在线' : live?.published ? '心跳中断' : '没在跑';
+  const botAlive = process === 'live';
+  const botState = botAlive ? '在线' : process === 'stale' ? '心跳中断' : '没在跑';
   const linked = link.connected;
   const peerDetail = !botAlive ? `适配进程${botState}，这一项无从判断`
     : !linked ? platform.connectionHint

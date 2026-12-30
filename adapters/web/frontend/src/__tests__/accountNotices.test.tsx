@@ -3,15 +3,17 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as api from '../api/supervisorClient';
-import { AccountWorkspaceSlot } from '../console/AccountWorkspace';
+import { AccountWorkspaceSlot } from './accountWorkspaceSlot';
 import { useSettingsStore } from '../store/settingsStore';
-import { scopeMigrationReply } from './fixtures/accountReplies';
+import { quietSharedLayer, scopeMigrationReply } from './fixtures/accountReplies';
+import { expandAccountSections } from './fixtures/accountSections';
 
 vi.mock('../api/supervisorClient', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../api/supervisorClient')>()),
   getInstances: vi.fn(), getPlatformAccount: vi.fn(), getPlatformLoginQrcode: vi.fn(),
   getAccountScope: vi.fn(), migrateAccountScope: vi.fn(), enterPlatformLoginMode: vi.fn(),
   switchPlatformAccount: vi.fn(), pinPlatformAccount: vi.fn(),
+  getIdentityLinks: vi.fn(), getPlatformState: vi.fn(), getPlatformRaw: vi.fn(),
 }));
 vi.mock('qrcode', () => ({ default: { toDataURL: vi.fn(async () => 'data:image/png;base64,QR') } }));
 
@@ -34,7 +36,7 @@ const ROUNDS_TO_RESTART_TIMEOUT = 61;
 const ROUNDS_TO_READ_TIMEOUT = 20;
 
 const instances: api.ConsoleInstance[] = [
-  { id: 'main', label: '主实例', path: '', current: true, idx: 0, platform: 'qq', account: '1000001' },
+  { id: 'main', label: '主实例', path: '', current: true, idx: 0, accounts: { qq: '1000001' } },
 ];
 const online: api.AccountStatus = {
   configured: true, reachable: true, is_login: true, online: true, account: '1000001', nick: '当前机器人',
@@ -59,6 +61,7 @@ const scopePlan: api.ScopeStatus = {
 };
 
 beforeEach(() => {
+  expandAccountSections('qq');
   vi.clearAllMocks();
   useSettingsStore.setState({ adminToken: 'admin-token', isAuthenticated: true });
   vi.mocked(api.getInstances).mockResolvedValue(instances);
@@ -68,6 +71,7 @@ beforeEach(() => {
   vi.mocked(api.migrateAccountScope).mockResolvedValue(scopeMigrationReply());
   vi.mocked(api.switchPlatformAccount).mockResolvedValue({ rosterError: '' });
   vi.mocked(api.pinPlatformAccount).mockResolvedValue({ rosterError: '' });
+  quietSharedLayer(api);
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('unexpected request')));
   window.history.replaceState(null, '', '/web/?view=settings&tab=qq-account');
   // 轮询在状态读回来之后才挂上，假定时器得先于 render 接管才推得动它。

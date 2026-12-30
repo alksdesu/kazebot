@@ -7,9 +7,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 
 from platforms.ids import normalize_id, same_id
+
+if TYPE_CHECKING:
+    from platforms.inbound import InboundFacts
 
 # 授权档位，由窄到宽。值是「这项能力最宽给到谁」，不是「谁在用」。
 OFF = "off"
@@ -65,49 +68,59 @@ class Capability:
     default: str = LISTED
 
 
+CAP_APPROVAL = "approval"
+CAP_MODEL = "model"
+CAP_DRAW_PRESET = "draw_preset"
+CAP_CUSTOM_FACE = "custom_face"
+CAP_CROSS_SESSION = "cross_session"
+CAP_CLEAR_MEMORY = "clear_memory"
+CAP_DREAM = "dream"
+CAP_PROACTIVE = "proactive"
+CAP_SEND_DEAD_LETTER = "send_dead_letter"
+
 CAPABILITIES: tuple[Capability, ...] = (
     Capability(
-        "approval", "审批",
+        CAP_APPROVAL, "审批",
         "工具调用需要人工放行时，私发给有这项权限的人。没有人有这项权限时一律自动拒绝。",
         widest=LISTED,
     ),
     Capability(
-        "model", "切换模型",
+        CAP_MODEL, "切换模型",
         "查看和切换当前对话模型。改的是全局配置，所有会话一起变。",
         widest=LISTED,
     ),
     Capability(
-        "draw_preset", "切换画师串",
+        CAP_DRAW_PRESET, "切换画师串",
         "改绘图预设。同样是全局的。",
         widest=LISTED,
     ),
     Capability(
-        "custom_face", "表情包管理",
+        CAP_CUSTOM_FACE, "表情包管理",
         "同步、命名、删除 bot 的收藏表情。改的是 bot 账号自己的表情库。",
         widest=LISTED,
     ),
     Capability(
-        "cross_session", "跨会话投递",
+        CAP_CROSS_SESSION, "跨会话投递",
         "借 bot 的身份往任意人或群发消息。没有这项权限的人只能把内容发回自己或本群。",
         widest=LISTED,
     ),
     Capability(
-        "clear_memory", "清空群记忆",
+        CAP_CLEAR_MEMORY, "清空群记忆",
         "清掉某个群的对话记忆。给到群主时只能清他自己那个群。",
         widest=GROUP_ADMIN, group_scoped=True,
     ),
     Capability(
-        "dream", "整理记忆",
+        CAP_DREAM, "整理记忆",
         "手动触发一次记忆整理：合并重复、清掉过期。整理的是全部会话和人物档案，不限本群，所以不给群主。",
         widest=LISTED,
     ),
     Capability(
-        "proactive", "主动发送",
+        CAP_PROACTIVE, "主动发送",
         "让 bot 主动发消息、发文件、发合并转发。给到群主时目标只能是他自己那个群。",
         widest=GROUP_ADMIN, group_scoped=True,
     ),
     Capability(
-        "send_dead_letter", "发送死信",
+        CAP_SEND_DEAD_LETTER, "发送死信",
         "查看和放行卡住的投递记录。清单里带真实群号和账号，只能给管理员名单。",
         widest=LISTED,
     ),
@@ -150,6 +163,17 @@ class Requester:
         object.__setattr__(self, "user_id", normalize_id(self.user_id))
         object.__setattr__(self, "group_id", normalize_id(self.group_id))
 
+    @classmethod
+    def from_facts(cls, facts: "InboundFacts") -> "Requester":
+        """入站事实里的身份原样搬过来。匿名的人没有核验过的号，群角色也不作数。"""
+        sender, conversation = facts.sender, facts.conversation
+        return cls(
+            user_id=sender.platform_id,
+            listed_admin=bool(sender.platform_id) and sender.listed_admin,
+            group_id=conversation.raw_id if conversation.is_group else "",
+            group_role="" if sender.anonymous else sender.group_role,
+        )
+
     @property
     def in_group(self) -> bool:
         return bool(self.group_id)
@@ -191,8 +215,37 @@ def may_see_target_roster(requester: Requester) -> bool:
     return requester.listed_admin
 
 
-def catalog() -> list[dict[str, Any]]:
-    """公布给控制台的能力清单。档位选项按这项能力实际允许的范围给，
+@dataclass(frozen=True)
+class Gate:
+    """一个请求者面前的各道能力门。grant_of 给出配置里某项能力眼下开到哪一档。"""
+
+    requester: Requester
+    grant_of: Callable[[str], Any]
+
+    def allows(self, capability_key: str) -> bool:
+        """这个人有没有这项能力。目标范围另判，见 scope_denied。"""
+        return allows(capability_key, self.grant_of(capability_key), self.requester)
+
+    def denial(self, capability_key: str, fallback: str) -> str | None:
+        """没有这项能力时回什么。None = 当作没有这个命令，一个字都不回。"""
+        # 档位关掉这件事只有名单里的人听得懂，对别人说等于公布这项能力存在。
+        if self.grant_of(capability_key) != OFF:
+            return fallback
+        if not self.requester.listed_admin:
+            return None
+        cap = BY_KEY.get(capability_key)
+        return f"「{cap.name if cap else capability_key}」已在配置里关闭。"
+
+    def scope_denied(self, capability_key: str, target_group_id: Any) -> str:
+        return scope_deny_reason(capability_key, self.requester, target_group_id)
+
+    @property
+    def sees_target_roster(self) -> bool:
+        return may_see_target_roster(self.requester)
+
+
+def catalog(capabilities: Iterable[Capability] = CAPABILITIES) -> list[dict[str, Any]]:
+    """公布给控制台的能力清单，平台只公布自己接了的那几项。档位选项按这项能力实际允许的范围给，
     免得界面上摆出一个选了也会被夹回去的选项。"""
     return [
         {
@@ -203,5 +256,5 @@ def catalog() -> list[dict[str, Any]]:
             "group_scoped": cap.group_scoped,
             "grants": [g for g in GRANTS if _MIN_RANK[g] >= _MIN_RANK[cap.widest]],
         }
-        for cap in CAPABILITIES
+        for cap in capabilities
     ]

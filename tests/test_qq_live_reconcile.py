@@ -312,19 +312,19 @@ class TestQueueWorkers:
         asyncio.run(exercise())
 
     def test_a_worker_reads_its_exit_decision_from_the_live_value(self) -> None:
-        """退出判定不能读钉住的快照：这个 task 活得比任何一条消息都长。"""
+        """退出判定不能读钉住的快照：这个 task 活得比任何一条消息都长。
+
+        钉住交给共用的工人，它取到件之后才钉（test_shared_inbound_queue 盯着）；这里盯住 QQ 没有自己先钉一层。
+        """
         source = adapter_source()
         function = next(
             node for node in ast.walk(ast.parse(source))
             if isinstance(node, ast.AsyncFunctionDef) and node.name == "_qq_queue_worker_forever"
         )
-        pins = [
-            node for node in ast.walk(function)
-            if isinstance(node, ast.With)
-            and any("pinned_live_config" in ast.unparse(item.context_expr) for item in node.items)
-        ]
-        assert pins, "worker 处理单条消息期间应当钉住配置"
-        assert all("_queue_worker_should_exit" not in ast.unparse(pin) for pin in pins)
+        body = ast.unparse(function)
+        assert "pinned=pinned_live_config" in body, "worker 处理单条消息期间应当钉住配置"
+        assert "should_exit=lambda: _queue_worker_should_exit(worker_index)" in body
+        assert not any(isinstance(node, ast.With) for node in ast.walk(function))
 
 
 async def _settle(rounds: int = 12) -> None:

@@ -7,6 +7,7 @@ import re
 from types import MappingProxyType
 from typing import Mapping
 from nonebot import get_driver
+from adapters._shared import command_syntax, management_commands, progress_notice
 from ..faces import face_display_name
 
 
@@ -31,50 +32,29 @@ _CQ_RE = re.compile(r"\[CQ:([^,\]]+)(?:,([^\]]*))?\]")
 _AT_QQ_RE = re.compile(r"\[(?:CQ:)?at[,:][^\]]*?qq=([^,\]\s]+)", re.IGNORECASE)
 
 
-# 命令一律 / 开头。裸词会把「画图软件推荐哪个」「可用表情」这类日常句子当命令截胡，
-# 而 / 不在可剥离前缀里，群聊私聊拿到的都是同一个字面量。全角 ／ 一并收：
-# 中文输入法下打出来的是另一个码位，用户看不出区别。
-_CMD_PREFIX = r"[/／]"
+_CMD_PREFIX = command_syntax.PREFIX
 
 
-# 尾参形态。命令只在这里分叉，别名表各自维护。
-_CMD_NO_ARG = r"\s*$"
+_CMD_NO_ARG = command_syntax.NO_ARG
 
 
-_CMD_OPT_COUNT = r"(?:\s+(\d+))?\s*$"
+_CMD_OPT_COUNT = command_syntax.OPT_COUNT
 
 
-_CMD_ONE_ARG = r"\s+(.+?)\s*$"
+_CMD_ONE_ARG = command_syntax.ONE_ARG
 
 
-_CMD_TWO_ARGS = r"\s+(\S+)\s+(.+?)\s*$"
+_CMD_TWO_ARGS = command_syntax.TWO_ARGS
 
 
-# 吞掉剩余全部内容。中文别名后面常常不带空格（/生图画只猫），所以不能要求词边界，
-# 代价是 /drawhelp 会被 draw 分支吃掉 —— 靠分派链里 help 先判来保证，顺序不能动。
-_CMD_REST = r"\s*(.*)$"
+# /drawhelp 会被吞尾的 draw 分支吃掉 —— 靠分派链里 help 先判来保证，顺序不能动。
+_CMD_REST = command_syntax.REST
 
 
-def _cmd_re(aliases: tuple[str, ...], tail: str = _CMD_NO_ARG) -> "re.Pattern[str]":
-    """把别名表编成「/别名 + 尾参」的命令正则。"""
-    body = "|".join(re.escape(alias) for alias in aliases)
-    return re.compile(rf"^{_CMD_PREFIX}(?:{body}){tail}", re.IGNORECASE)
+_cmd_re = command_syntax.command_re
 
 
-def _strip_command_prefix(text: str) -> str:
-    """剥掉引导斜杠交给集合式命令解析；不是命令返回空串。
-
-    首段里再出现斜杠的一律不认：群里贴 /var/log/x 这类路径很常见，
-    而开了前缀触发信号之后它们照样会走到命令链上来。
-    """
-    raw = str(text or "").strip()
-    if not raw or raw[0] not in "/／":
-        return ""
-    body = raw[1:].lstrip()
-    head = body.split(None, 1)[0] if body else ""
-    if not head or "/" in head or "／" in head:
-        return ""
-    return body
+_strip_command_prefix = command_syntax.strip_prefix
 
 
 _CUSTOM_FACE_LIST_RE = _cmd_re(("表情列表", "收藏表情列表", "emoji列表", "可用表情"), _CMD_OPT_COUNT)
@@ -86,7 +66,7 @@ _CUSTOM_FACE_DETAIL_LIST_RE = _cmd_re(("表情详情列表", "收藏表情详情
 _CUSTOM_FACE_SYNC_RE = _cmd_re(("同步表情列表", "刷新表情列表", "更新表情列表"))
 
 
-_STICKER_RE = _cmd_re(("表情包", "表情包库", "图库"), _CMD_REST)
+_STICKER_RE = management_commands.STICKER_RE
 
 
 _CUSTOM_FACE_HELP_RE = _cmd_re(("表情包帮助", "表情帮助", "表情包命令", "表情命令帮助"))
@@ -119,13 +99,10 @@ _DRAW_PRESET_SWITCH_RE = _cmd_re(
 )
 
 
-_MODEL_SWITCH_RE = _cmd_re(
-    ("切换模型", "切换主模型", "切模型", "设置模型", "setmodel", "switchmodel"), _CMD_ONE_ARG,
-)
+_MODEL_SWITCH_RE = management_commands.MODEL_SWITCH_RE
 
 
-# 去掉了「模型帮助」：它和「当前模型」是同一个分支，只回一行模型名，叫帮助属于误导。
-_MODEL_SHOW_RE = _cmd_re(("当前模型", "查看模型", "model", "showmodel"))
+_MODEL_SHOW_RE = management_commands.MODEL_SHOW_RE
 
 
 DRAW_NODE_ID = "draw.novelai_planner"
@@ -151,13 +128,7 @@ _REACT_MODEL_EMOJIS: Mapping[str, str] = MappingProxyType({
 assert all(_REACT_MODEL_EMOJIS.values())
 
 
-_SEARCH_PROGRESS_FIRST_NOTICE = "已收到联网搜索请求，正在检索网页资料，可能需要几秒钟……"
-
-
-_SEARCH_PROGRESS_STILL_RUNNING_NOTICE = "还在联网搜索中（已等 {waited} 秒），我会拿到结果后马上整理回复。"
-
-
-_SEARCH_PROGRESS_STILL_RUNNING_DELAY_SEC = 20.0
-
-
-_SEARCH_TOOLS = frozenset({"web_search", "native_search", "exa_search", "x_search"})
+_SEARCH_PROGRESS_FIRST_NOTICE = progress_notice.FIRST_NOTICE
+_SEARCH_PROGRESS_STILL_RUNNING_NOTICE = progress_notice.STILL_RUNNING_NOTICE
+_SEARCH_PROGRESS_STILL_RUNNING_DELAY_SEC = progress_notice.STILL_RUNNING_DELAY_SEC
+_SEARCH_TOOLS = progress_notice.SEARCH_TOOLS

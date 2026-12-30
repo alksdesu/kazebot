@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from providers.base import MEDIA_KINDS, media_kind, media_part
 from toolbox.reload_seqs import ReloadSeqs
 
 from ._helpers import SessionInfo, _now
@@ -28,7 +29,7 @@ def _build_multimodal_content(
 ) -> list[dict[str, Any]] | str:
     """将文本和附件合并为多模态消息内容。
 
-    图片附件生成 file:// image_url 引用；
+    图片、音频、视频附件生成 file:// 引用；
     文本文件附件生成元数据文本引用（不读内容）。
     """
     parts: list[dict[str, Any]] = []
@@ -45,6 +46,10 @@ def _build_multimodal_content(
             name = att.get("name") or _Path(path).name
             mime = att.get("mime_type") or "text/plain"
             parts.append({"type": "text", "text": f"[Attached file: {name} | type: {mime} | path: {path}]"})
+        elif att_type in MEDIA_KINDS and media_kind(str(att.get("mime_type") or "")) == att_type:
+            parts.append(media_part(f"file://{path}", str(att["mime_type"]).strip()))
+        elif att_type in MEDIA_KINDS:
+            parts.append({"type": "text", "text": f"[Attached {att_type}: path: {path}]"})
         else:
             # Image: file:// reference
             parts.append({"type": "image_url", "image_url": {"url": f"file://{path}"}})

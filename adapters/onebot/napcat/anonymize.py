@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
 from nonebot.adapters.onebot.v11 import Event
@@ -10,7 +9,11 @@ from engine import memory_subjects
 from platforms.builtin import QQ_NAPCAT
 from ..config import CLONOTH_WORKSPACE
 from adapters._shared.conversation_hash import ConversationKeys, platform_conversation_secret
-from adapters._shared.memory_hints import collect_subjects as collect_memory_subjects
+from adapters._shared.memory_hints import (
+    collect_subjects as collect_memory_subjects,
+    enrollable_alias,
+    private_conversation_key,
+)
 from ..segments import at_segment_user_ids
 
 from . import common, identity, proactive, state
@@ -96,47 +99,23 @@ def _enrolled_subject_display_names() -> Dict[str, str]:
     return names
 
 
-def _record_memory_subject_interaction(event: Event, direct: bool = True) -> str:
+def _record_memory_subject_interaction(event: Event, direct: bool = True, conversation_key: str = "") -> str:
     """主动找过 bot 的人才建档；返回发起人的匿名别名（无论建不建档都返回）。
 
     建档意味着「以后提到他就全量加载他的档案」，所以门槛是本人主动发起（@ bot /
     触发前缀 / 私聊）。别名照常返回：他若早已建档，本轮仍该加载他的记忆。
+    conversation_key 是这条消息所在会话的稳定键，私聊时连同建档一起记下。
     """
     alias = identity._event_user_alias(event)
-    # 匿名身份不可核验且按天轮换，建档等于把不同人的记忆混进同一份档案。
-    if direct and alias and alias != "UserUnknown" and not alias.startswith("Anon"):
+    if direct and enrollable_alias(alias):
         display = identity._event_display_name(event)
         # 没名片时显示名就是别名本身，别名另有匹配路径，存进去只是冗余。
         memory_subjects.record_interaction(
             Path(CLONOTH_WORKSPACE), alias,
             display_name="" if display == alias else display,
+            private_conversation=private_conversation_key(conversation_key),
         )
     return alias
-
-
-_SUBJECT_STICKY_TTL_SEC = 300.0
-
-
-_SUBJECT_STICKY_MAX_KEYS = 512
-
-
-def _sticky_memory_subjects(conversation_key: str, subjects: List[str]) -> List[str]:
-    """把上一轮涉及的人并进本轮。
-
-    「@张三」的下一轮通常是「他电话多少」，那句里没有任何别名，只看当前这句会整轮
-    召回不到。存回去的始终是本轮实际出现的人，不含继承来的 —— 否则谁进来一次就永久驻留。
-    """
-    now = time.monotonic()
-    prev_at, prev = state._adapter.sticky_subjects.get(conversation_key, (0.0, []))
-    state._adapter.sticky_subjects[conversation_key] = (now, list(subjects))
-    state._adapter.sticky_subjects.move_to_end(conversation_key)
-    while len(state._adapter.sticky_subjects) > _SUBJECT_STICKY_MAX_KEYS:
-        state._adapter.sticky_subjects.popitem(last=False)
-    if now - prev_at > _SUBJECT_STICKY_TTL_SEC:
-        return list(subjects)
-    merged = list(subjects)
-    merged.extend(alias for alias in prev if alias not in merged)
-    return merged
 
 
 def _collect_memory_subjects(
@@ -149,7 +128,7 @@ def _collect_memory_subjects(
     只认发言人自己这句话 —— 群历史每行都带 `名字(UserX):` 前缀，拿整块历史去扫等于把近
     20 行里说过话的人全部拉进来，每人一整份档案。
     """
-    sender_alias = _record_memory_subject_interaction(event, direct)
+    sender_alias = _record_memory_subject_interaction(event, direct, conversation_key)
     try:
         message = event.get_message()
     except Exception:
@@ -161,7 +140,7 @@ def _collect_memory_subjects(
         alias_of_user_id=_anonymize_user_id,
         display_names=_enrolled_subject_display_names(),
     )
-    return _sticky_memory_subjects(conversation_key, subjects)
+    return state._adapter.sticky_subjects.carry(conversation_key, subjects)
 
 
 def _resolve_at_alias_to_real(token: str) -> str:

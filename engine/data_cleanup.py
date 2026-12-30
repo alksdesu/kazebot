@@ -59,9 +59,9 @@ from engine.memory_namespace import (  # noqa: E402
     memory_root,
     namespace_dirs,
 )
-from platforms.descriptor import HOOK_MAINTENANCE  # noqa: E402
+from platforms.descriptor import HOOK_MAINTENANCE, PlatformDescriptor  # noqa: E402
 from platforms.maintenance import SCOPE_WORKSPACE, SCOPES  # noqa: E402
-from platforms.registry import MissingPlatformHook, current_platform, platform_hook  # noqa: E402
+from platforms.registry import MissingPlatformHook, platform_hook, running_platforms  # noqa: E402
 from workspace import resolve_workspace_root  # noqa: E402
 
 # ── Paths ──────────────────────────────────────
@@ -266,13 +266,17 @@ class _CleanupContext:
 
 
 def run_platform_maintenance(scopes: frozenset[str] = CLEANUP_SCOPES["all"]):
-    """本实例平台自己的定期维护，比如清适配器和平台客户端攒的缓存，由平台描述的 maintenance 钩子给出。
+    """本实例各渠道自己的定期维护，比如清适配器和平台客户端攒的缓存，由平台描述的 maintenance 钩子给出。
 
-    只跑本实例在跑的那个平台：别的平台的客户端不在这台实例底下，清它的缓存目录清的是别人的东西。
+    只跑本实例在跑的渠道：别的平台的客户端不在这台实例底下，清它的缓存目录清的是别人的东西。
     scopes 之外的不跑，只记一笔，免得日志里看不出那一项去哪了。
     """
     context = _CleanupContext(workspace_root=DATA_DIR.parent, data_dir=DATA_DIR)
-    platform = current_platform()
+    for platform in running_platforms():
+        _run_maintenance(platform, context, scopes)
+
+
+def _run_maintenance(platform: PlatformDescriptor, context: _CleanupContext, scopes: frozenset[str]) -> None:
     try:
         tasks = platform_hook(platform, HOOK_MAINTENANCE).maintenance_tasks()
     except MissingPlatformHook:

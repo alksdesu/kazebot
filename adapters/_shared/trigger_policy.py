@@ -10,7 +10,7 @@ import re
 from collections import deque
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from platforms.ids import normalize_id
 from platforms.inbound import InboundFacts
@@ -499,6 +499,24 @@ def matched_prefix(text: str, words: tuple[str, ...]) -> str:
         if token and value.startswith(token):
             return token
     return ""
+
+
+# / 与 ／ 只参与触发判定不参与剥离：命令要求字面斜杠，剥掉会失配，贴 /www/... 这类绝对路径时正文也会被静默改写。
+UNSTRIPPABLE_PREFIXES: frozenset[str] = frozenset({"/", "／"})
+
+
+def strippable_prefixes(prefixes: Iterable[str]) -> tuple[str, ...]:
+    """交给模型前要从句首剥掉的那几个触发前缀。"""
+    return tuple(prefix for prefix in prefixes if prefix not in UNSTRIPPABLE_PREFIXES)
+
+
+def strip_trigger_prefix(text: str, prefixes: Iterable[str]) -> str:
+    """剥掉句首的触发前缀；剥完什么都不剩就原样留着。prefixes 给 strippable_prefixes 的结果。"""
+    value = (text or "").strip()
+    for prefix in prefixes:
+        if value.startswith(prefix):
+            return value[len(prefix):].strip() or value
+    return value
 
 
 def trigger_source(inp: TriggerInput, signal: str = "") -> str:

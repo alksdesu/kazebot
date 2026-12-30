@@ -10,7 +10,7 @@ import re
 import threading
 from pathlib import Path
 from types import MappingProxyType, ModuleType
-from typing import Any, Collection, Mapping
+from typing import Any, Collection, Iterable, Mapping
 
 from .builtin import BUILTIN_PLATFORMS
 from .descriptor import (
@@ -23,6 +23,7 @@ from .descriptor import (
     PlatformDescriptor,
     normalize_name,
 )
+from .ids import normalize_id
 
 # 稳定会话键的摘要部分，与适配器侧 conversation_hash.digest 的输出同形。
 DIGEST_PATTERN = r"[0-9a-f]{24}"
@@ -38,8 +39,9 @@ STANDARD_STATE_FILES: Mapping[str, str] = MappingProxyType({
 })
 # 全平台共用的别名编号：记忆跨平台共享，UserA 在哪个平台都只能是同一个人。平台 id 不带点，不会和它撞名。
 ALIAS_NUMBERING_FILE = "alias_numbering.json"
-# 一个实例只跑一个平台，由这个变量声明；没写的是改造前按 QQ 号开的实例。
+# 实例跑哪几个渠道由这个变量声明，逗号分隔；没写的实例跑的是 QQ。
 PLATFORM_ENV = "CLONOTH_PLATFORM"
+PLATFORM_SEPARATOR = ","
 DEFAULT_PLATFORM_ID = "qq"
 
 _lock = threading.Lock()
@@ -121,14 +123,37 @@ def platform_named(name: Any) -> PlatformDescriptor:
     return platform
 
 
-def current_platform_id(environ: Mapping[str, str] | None = None) -> str:
+def split_platform_names(raw: Any) -> tuple[str, ...]:
+    """逗号分隔的平台声明拆成名字，按写的顺序去重，空段不算。认不认得这些名字由调用方再查。"""
+    names = (normalize_name(part) for part in str(raw or "").split(PLATFORM_SEPARATOR))
+    return tuple(dict.fromkeys(name for name in names if name))
+
+
+def join_platform_names(names: Iterable[str]) -> str:
+    return PLATFORM_SEPARATOR.join(names)
+
+
+def declared_platform_names(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """实例声明要跑的平台，一个都没写就是 QQ。"""
     source = os.environ if environ is None else environ
-    return normalize_name(source.get(PLATFORM_ENV, "")) or DEFAULT_PLATFORM_ID
+    return split_platform_names(source.get(PLATFORM_ENV, "")) or (DEFAULT_PLATFORM_ID,)
 
 
-def current_platform(environ: Mapping[str, str] | None = None) -> PlatformDescriptor:
-    """本实例在跑的那个平台。运行期「我在跑什么」都认它；认会话键、兜底防护这类解析期的事仍认全部平台。"""
-    return platform_named(current_platform_id(environ))
+def running_platforms(environ: Mapping[str, str] | None = None) -> tuple[PlatformDescriptor, ...]:
+    """本实例在跑的渠道，按声明的顺序。运行期「我在跑什么」都认它；认会话键、兜底防护这类解析期的事仍认全部平台。
+
+    声明里有一个不认识的就抛 UnknownPlatform，不替它挑认得的那几个先跑。
+    """
+    found = {platform.id: platform for platform in map(platform_named, declared_platform_names(environ))}
+    return tuple(found.values())
+
+
+def declared_account(platform: PlatformDescriptor, environ: Mapping[str, str] | None = None) -> str:
+    """实例 .env 里给这个渠道写的账号。登录之后才知道账号的平台、没写、写得不合形状，都是空串。"""
+    if not platform.account_env:
+        return ""
+    source = os.environ if environ is None else environ
+    return normalize_id(source.get(platform.account_env), platform.id_shape)
 
 
 def split_conversation_key(conversation_key: Any) -> tuple[str, str]:

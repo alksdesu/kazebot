@@ -15,11 +15,11 @@ from platforms.live import file_fingerprint, live_status, read_live_state, same_
 from platforms.registry import (
     MissingPlatformHook,
     all_platforms,
-    current_platform,
     features_module,
     get_platform,
     platform_config_path,
     platform_hook,
+    running_platforms,
 )
 from platforms.wording import name_with
 
@@ -51,13 +51,12 @@ def config_file_name(workspace_root: Path, platform: PlatformDescriptor) -> str:
 
 
 def published_states(workspace_root: Path) -> dict[str, dict[str, Any]]:
-    """本实例 bot 最近一次公布的生效快照，按平台 id。失联的也算：写在配置和 env 里的设置不随 bot 停下而消失。
+    """本实例各渠道的 bot 最近一次公布的生效快照，按平台 id。失联的也算：写在配置和 env 里的设置不随 bot 停下而消失。
 
-    只认本实例在跑的平台：换过平台的实例盘上还留着那个平台的旧快照，算进来会拿早已不跑的 bot 的兜底当真。
+    只认本实例在跑的渠道：撤掉过渠道的实例盘上还留着那个平台的旧快照，算进来会拿早已不跑的 bot 的兜底当真。
     """
-    platform = current_platform()
-    state = read_live_state(platform, workspace_root)
-    return {platform.id: state} if state else {}
+    states = {platform.id: read_live_state(platform, workspace_root) for platform in running_platforms()}
+    return {platform_id: state for platform_id, state in states.items() if state}
 
 
 def platform_health(workspace_root: Path, platform: PlatformDescriptor) -> dict[str, Any]:
@@ -204,10 +203,10 @@ def create_platform_router(workspace_root: Path) -> APIRouter:
 
     @router.get("")
     def list_platforms() -> dict[str, Any]:
-        # 全部平台都给：前端靠它认会话键的前缀，迁移过来的历史会话出自别的平台也得认得出。current 才是本实例在跑的那个。
+        # 全部平台都给：前端靠它认会话键的前缀，迁移过来的历史会话出自别的平台也得认得出。running 才是本实例在跑的那几个。
         return {
             "platforms": [platform.public_dict() for platform in all_platforms()],
-            "current": current_platform().id,
+            "running": [platform.id for platform in running_platforms()],
         }
 
     @router.get("/{platform_id}")

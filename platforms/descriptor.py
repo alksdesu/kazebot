@@ -309,6 +309,8 @@ class PlatformDescriptor:
     instance_ports: tuple[InstancePort, ...] = ()
     # 建实例时 instance_env 钩子写进 .env 的变量名。端口、监听地址、连接令牌都是实例身份，共享组里不能跟着配置走。
     instance_env: tuple[str, ...] = ()
+    # 账号写在实例 .env 的哪个变量里：建实例时照它写，supervisor 启动时照它记进清单。登录之后才知道账号的平台留空。
+    account_env: str = ""
     # root 侧建协议端容器时从实例 .env 读的设备身份（主机名、MAC 这类）。每个实例是一台设备，共享组里不能跟着走。
     device_env: tuple[str, ...] = ()
     # 平台进程的入口脚本（相对工作区）。和 engine/** 一样是重启即执行的代码，policy 默认要审批才能改。
@@ -340,6 +342,9 @@ class PlatformDescriptor:
         bad_env = [name for name in self.instance_env if not _ENV_NAME.match(name)]
         if bad_env:
             raise ValueError(f"platform {self.id!r} instance env names must be UPPER_SNAKE_CASE: {bad_env}")
+        # 账号就是实例身份：没列进 instance_env，共享组会把它连同配置抄给组里别的实例。
+        if self.account_env and self.account_env not in self.instance_env:
+            raise ValueError(f"platform {self.id!r} account env must be one of its instance env names: {self.account_env!r}")
         if isinstance(self.device_env, str):
             raise ValueError(f"platform {self.id!r} device_env must list env names, not be a single string")
         bad_device = [name for name in self.device_env if not _ENV_NAME.match(name)]

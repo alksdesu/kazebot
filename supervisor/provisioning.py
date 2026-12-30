@@ -10,7 +10,7 @@ import contextlib
 import logging
 import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -23,8 +23,10 @@ from platforms.registry import (
     PLATFORM_ENV,
     MissingPlatformHook,
     UnknownPlatform,
+    join_platform_names,
     platform_hook,
     platform_named,
+    split_platform_names,
 )
 from platforms.wording import name_with
 
@@ -36,6 +38,7 @@ from .instances import (
     NoFreeIndex,
     account_owner_in,
     allocate_index,
+    instance_workspace,
     instances_file,
     is_instance_id,
     load_instances,
@@ -79,9 +82,8 @@ class Plan:
     workspace: Path
     ports: dict[str, int]
     prefix: str
-    platform: str = DEFAULT_PLATFORM_ID
-    # 建实例时还没登录的话是空串，扫码登上之后由账号页记进清单。
-    account: str = ""
+    # 新实例跑的渠道和各自的账号，按声明的顺序。建实例时还没登录的是空串，登上之后由账号页记进清单。
+    accounts: Mapping[str, str] = field(default_factory=lambda: {DEFAULT_PLATFORM_ID: ""})
 
 
 def validate_instance_id(raw: str) -> str:
@@ -95,7 +97,7 @@ def validate_instance_id(raw: str) -> str:
 
 
 def resolve_platform(raw: Any) -> PlatformDescriptor:
-    """新实例要跑的平台。没写就是 QQ，和没声明平台的老实例一样。"""
+    """新实例要跑的一个平台。没写就是 QQ，和没声明平台的老实例一样。"""
     try:
         return platform_named(str(raw or "").strip() or DEFAULT_PLATFORM_ID)
     except UnknownPlatform as error:
@@ -113,28 +115,30 @@ def normalize_account(platform: PlatformDescriptor, raw: Any) -> str:
     return account
 
 
-def platform_account_from(body: Mapping[str, Any]) -> tuple[PlatformDescriptor, str]:
-    """请求里的平台和账号。
+def normalize_accounts(raw: Any) -> dict[str, str]:
+    """新实例要跑的渠道和各自的账号，按写的顺序。没给就是只跑 QQ；哪个渠道的账号都可以先空着。"""
+    if raw is None:
+        return {resolve_platform(None).id: ""}
+    if not isinstance(raw, Mapping) or not raw:
+        raise ProvisionError("accounts 要写成「平台 id: 账号」，至少一个渠道")
+    accounts: dict[str, str] = {}
+    for name, value in raw.items():
+        # 空着的名字会被当成没写平台、落到 QQ 上，等于替请求挑了一个它没说的渠道。
+        if not str(name or "").strip():
+            raise ProvisionError("accounts 里有一项没写平台 id")
+        platform = resolve_platform(name)
+        if platform.id in accounts:
+            raise ProvisionError(name_with(platform.display_name, "在 accounts 里写了两遍"))
+        accounts[platform.id] = normalize_account(platform, value)
+    return accounts
 
-    没开页面刷新的旧控制台还会发一个实例挂几个平台时的 accounts 映射：只有一项时照认，
-    多于一项说明它还以为一个实例能挂多个平台，直接拒掉，不替它挑。
-    """
-    if "platform" in body or "account" in body:
-        platform = resolve_platform(body.get("platform"))
-        return platform, normalize_account(platform, body.get("account"))
-    legacy = body.get("accounts")
-    if legacy is None:
-        return resolve_platform(None), ""
-    if not isinstance(legacy, Mapping):
-        raise ProvisionError("accounts 要写成「平台 id: 账号」")
-    filled = [(name, value) for name, value in legacy.items() if str(value or "").strip()]
-    if len(filled) > 1:
-        raise ProvisionError("一个实例只跑一个平台，请刷新控制台后重新建")
-    if not filled:
-        return resolve_platform(next(iter(legacy), None)), ""
-    name, value = filled[0]
-    platform = resolve_platform(name)
-    return platform, normalize_account(platform, value)
+
+def accounts_from(body: Mapping[str, Any]) -> dict[str, str]:
+    """请求里要跑的渠道和账号。只开一个渠道时也认 platform 加 account：没刷新页面的旧控制台发的是这种。"""
+    if body.get("accounts") is not None:
+        return normalize_accounts(body["accounts"])
+    platform = resolve_platform(body.get("platform"))
+    return {platform.id: normalize_account(platform, body.get("account"))}
 
 
 def data_root(workspace_root: Path) -> Path:
@@ -188,19 +192,18 @@ def plan_instance(
     *,
     instance_id: str,
     label: str,
-    platform: PlatformDescriptor | None = None,
-    account: str = "",
+    accounts: Mapping[str, Any] | None = None,
 ) -> Plan:
     """算出新实例的落点。不落盘，纯计算，便于先给前端看一眼。"""
     instance_id = validate_instance_id(instance_id)
-    platform = platform or resolve_platform(None)
-    account = normalize_account(platform, account)
+    accounts = normalize_accounts(accounts)
     rows = _roster(workspace_root)
     if any(row["id"] == instance_id for row in rows):
         raise ProvisionError(f"{instance_id} 已经在清单里了")
-    owner = account_owner_in(rows, platform.id, account)
-    if owner is not None:
-        raise ProvisionError(f"{account} 已经归实例 {owner['label']} 管了，同一个号两边登会互相踢下线")
+    for platform_id, account in accounts.items():
+        owner = account_owner_in(rows, platform_id, account)
+        if owner is not None:
+            raise ProvisionError(f"{account} 已经归实例 {owner['label']} 管了，同一个号两边登会互相踢下线")
 
     root = data_root(workspace_root)
     target = root / instance_id
@@ -227,26 +230,36 @@ def plan_instance(
         workspace=target,
         ports=ports_for(idx),
         prefix=prefix_for(idx, instance_id),
-        platform=platform.id,
-        account=account,
+        accounts=accounts,
     )
 
 
-def _platform_env(plan: Plan) -> list[str]:
-    """只写实例自己那个平台的几行：别的平台的端口和令牌写进来，只会让人以为这个实例也在跑它。"""
-    platform = platform_named(plan.platform)
+def _channel_env(platform: PlatformDescriptor, idx: int, ports: Mapping[str, int], account: str) -> dict[str, str]:
+    """一个渠道要写进实例 .env 的键和值：账号写在环境变量里的平台先写账号，再是平台钩子给的端口和令牌。"""
+    values = {platform.account_env: account} if platform.account_env else {}
     try:
         module = platform_hook(platform, HOOK_INSTANCE_ENV)
     except MissingPlatformHook:
-        return []
-    ports = {port.name: plan.ports[port.name] for port in platform.instance_ports}
-    return list(module.instance_env(plan.idx, ports))
+        return values
+    for line in module.instance_env(idx, {port.name: ports[port.name] for port in platform.instance_ports}):
+        key, _, value = line.partition("=")
+        values[key.strip()] = value
+    return values
+
+
+def _platform_env(plan: Plan) -> list[str]:
+    """只写实例要跑的那几个渠道的行：别的平台的端口和令牌写进来，只会让人以为这个实例也在跑它。"""
+    return [
+        config_layout.env_assignment(key, value)
+        for platform_id, account in plan.accounts.items()
+        for key, value in _channel_env(platform_named(platform_id), plan.idx, plan.ports, account).items()
+    ]
 
 
 def _env_body(plan: Plan) -> str:
     lines = [
         f"# 实例 {plan.instance_id} ({plan.label})",
-        f"{PLATFORM_ENV}={plan.platform}",
+        f"{PLATFORM_ENV}={join_platform_names(plan.accounts)}",
         f"CLONOTH_PORT={plan.ports['supervisor']}",
         f"CLONOTH_BASE_URL=http://127.0.0.1:{plan.ports['supervisor']}{plan.prefix}",
         *_platform_env(plan),
@@ -299,11 +312,85 @@ def scaffold(plan: Plan, workspace_root: Path) -> None:
             instance_id=plan.instance_id,
             label=plan.label,
             idx=plan.idx,
-            platform=plan.platform,
-            account=plan.account,
+            accounts=plan.accounts,
         )
     except InstanceDirectoryError as error:
         raise _unreadable_roster(error, f"没有登记 {plan.instance_id}") from error
+
+
+@dataclass(frozen=True)
+class ChannelAdded:
+    instance_id: str
+    idx: int
+    workspace: Path
+    # 加完之后实例声明要跑的全部渠道，按 .env 里的顺序。
+    channels: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _Home:
+    """按名字找到的一个已有实例，连同找它时读的那份清单。"""
+
+    instance_id: str
+    workspace: Path
+    idx: int
+    roster: list[dict[str, Any]]
+
+
+def _home_of(workspace_root: Path, instance_id: str) -> _Home:
+    rows = _roster(workspace_root)
+    if not rows:
+        # 没启用多开的单实例部署没有清单，代码目录里就这一个实例。
+        return _Home(instance_id, Path(workspace_root), 0, rows)
+    instance_id = validate_instance_id(instance_id)
+    row = next((r for r in rows if r["id"] == instance_id), None)
+    if row is None:
+        raise ProvisionError(f"{instance_id} 不在清单里")
+    workspace, idx = instance_workspace(workspace_root, row), row["idx"]
+    if workspace is None or not 0 <= idx <= MAX_INDEX:
+        raise ProvisionError(f"认不出 {instance_id} 的工作区和序号，先在服务器上核对清单里它那一条")
+    return _Home(instance_id, workspace, idx, rows)
+
+
+def _declared(env_path: Path) -> tuple[dict[str, str], tuple[str, ...]]:
+    """实例的 .env，和它声明接的渠道（按写的先后，没声明的是默认平台）。"""
+    if not env_path.is_file():
+        raise ProvisionError(f"{env_path} 不存在，这个实例还没建好")
+    current = config_layout.read_env_file(env_path)
+    names = split_platform_names(current.get(PLATFORM_ENV, "")) or (DEFAULT_PLATFORM_ID,)
+    return current, tuple(dict.fromkeys(resolve_platform(name).id for name in names))
+
+
+def declared_channels(workspace_root: Path, *, instance_id: str) -> tuple[str, ...]:
+    """一个已有的实例现在声明接的渠道，按 .env 里的顺序。"""
+    return _declared(_home_of(workspace_root, instance_id).workspace / ".env")[1]
+
+
+def add_channel(workspace_root: Path, *, instance_id: str, platform: Any, account: Any = "") -> ChannelAdded:
+    """给已有的实例再接一个渠道。只改它的 .env：服务由 root 侧起，清单等它的 supervisor 重启后自己对上。
+
+    已经写着的端口和令牌不动，协议端和平台进程正照着它们连着。账号给了就换成给的，没给就留着原来的。
+    """
+    target = resolve_platform(platform)
+    wanted = normalize_account(target, account)
+    home = _home_of(workspace_root, instance_id)
+    instance_id, workspace, idx = home.instance_id, home.workspace, home.idx
+    owner = account_owner_in([r for r in home.roster if r["id"] != instance_id], target.id, wanted)
+    if owner is not None:
+        raise ProvisionError(f"{wanted} 已经归实例 {owner['label']} 管了，同一个号两边登会互相踢下线")
+
+    env_path = workspace / ".env"
+    current, declared = _declared(env_path)
+    channels = tuple(dict.fromkeys([*declared, target.id]))
+    updates = {PLATFORM_ENV: join_platform_names(channels)}
+    for key, value in _channel_env(target, idx, ports_for(idx), wanted).items():
+        if key not in current or (key == target.account_env and wanted):
+            updates[key] = value
+    try:
+        config_layout.edit_env_file(env_path, updates, mode=_ENV_FILE_MODE)
+    except OSError as error:
+        raise ProvisionError(f"{env_path} 写不进去：{config_layout.config_error_text(error)}") from error
+    return ChannelAdded(instance_id=instance_id, idx=idx, workspace=workspace, channels=channels)
 
 
 async def _systemctl(*args: str) -> tuple[int, str]:
@@ -412,6 +499,7 @@ def guard_removable(workspace_root: Path, instance_id: str, *, current_prefix: s
 
 __all__ = [
     "CREATE_UNIT",
+    "ChannelAdded",
     "INSTANCE_ID_PATTERN",
     "MAX_INDEX",
     "Plan",
@@ -420,14 +508,17 @@ __all__ = [
     "REMOVE_UNIT",
     "RESERVED_IDS",
     "RosterUnreadable",
+    "add_channel",
     "data_root",
+    "declared_channels",
     "forget",
     "guard_removable",
     "hand_to_root",
     "log_path",
+    "accounts_from",
     "normalize_account",
+    "normalize_accounts",
     "plan_instance",
-    "platform_account_from",
     "resolve_platform",
     "progress",
     "scaffold",

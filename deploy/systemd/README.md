@@ -4,7 +4,7 @@ This directory contains optional systemd unit templates for a Debian deployment 
 
 ## Multi-instance templates
 
-`kazebot@.service` and `kazebot-qq@.service` run one bot per instance, all sharing a single checkout. Each instance runs exactly one platform, declared as `CLONOTH_PLATFORM` in its `.env` (instances without it run QQ), and logs in one account; `kazebot-qq@` is the adapter unit for QQ instances. The supervisor and the QQ adapter exit with status 78 when the declared platform is unknown or not the one the unit serves, and the units do not restart on it. The instance name is the instance id (a lowercase slug, or the QQ number for instances created before ids existed); the workspace is `/opt/kazebot-data/<id>`. `deploy/new_instance.sh <id> [label] [qq]` lays out the workspace and hands the rest to `kazebot-provision@<id>`, which installs and enables these units. To do it by hand:
+`kazebot@.service` and the adapter templates run one bot per instance, all sharing a single checkout. An instance serves one or more platforms, declared as a comma-separated `CLONOTH_PLATFORM` in its `.env` (instances without it run QQ), with one account per platform. Each platform has its own adapter unit: `kazebot-qq@` for QQ, `kazebot-feishu@` for Feishu. Adapter units are bound to the instance's supervisor, so restarting `kazebot@<id>` restarts them too. The supervisor exits with status 78 when a declared platform is unknown, and an adapter exits with 78 when its platform is not among the declared ones or its credentials are missing or refused; the units do not restart on that status. The instance name is the instance id (a lowercase slug, or the QQ number for instances created before ids existed); the workspace is `/opt/kazebot-data/<id>`. `deploy/new_instance.sh <id> [label] [qq] [platform=account ...]` lays out the workspace and hands the rest to `kazebot-provision@<id>`, which installs and enables the units for the declared platforms. To do it by hand for a QQ instance:
 
 ```bash
 sudo cp deploy/systemd/kazebot@.service deploy/systemd/kazebot-qq@.service /etc/systemd/system/
@@ -12,7 +12,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now kazebot@<id> kazebot-qq@<id>
 ```
 
-See `deploy/MULTI-ACCOUNT.md` for ports, NapCat containers, and the shared console.
+`kazebot-feishu.service` is the same adapter for the main instance. `bootstrap.sh` and `install_provision.sh` install it without enabling it; `deploy/add_channel.sh <id> feishu [app-id]` declares the platform in the instance's `.env`, enables the unit and restarts the supervisor.
+
+See `deploy/MULTI-ACCOUNT.md` for ports, NapCat containers, adding a platform to an existing instance and the shared console, and `deploy/FEISHU.md` for setting up the Feishu app.
 
 ## Host cleanup timer
 

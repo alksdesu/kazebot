@@ -37,7 +37,7 @@ from adapters._shared.live_config import (  # noqa: E402
 )
 from adapters.onebot import console_layout  # noqa: E402
 from adapters.onebot.live_config import LIVE_KEYS  # noqa: E402
-from platforms.builtin import QQ_NAPCAT  # noqa: E402
+from platforms.builtin import FEISHU, QQ_NAPCAT  # noqa: E402
 from platforms.descriptor import HOOK_CONSOLE_SCHEMA  # noqa: E402
 from platforms.registry import all_platforms, platform_hook  # noqa: E402
 
@@ -448,7 +448,7 @@ class TestFrontendSnapshot:
     def test_the_snapshot_covers_every_platform_with_a_console(self) -> None:
         stored = json.loads(_console_fixture.FIXTURE.read_text(encoding="utf-8"))
 
-        assert set(stored["platforms"]) == {QQ_NAPCAT.id}
+        assert set(stored["platforms"]) == {QQ_NAPCAT.id, FEISHU.id}
 
 
 class TestFrontendIcons:

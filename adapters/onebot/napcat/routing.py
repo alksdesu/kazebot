@@ -33,8 +33,7 @@ def _purge_account_scoped_caches() -> None:
     state._adapter.clear_barriers.clear()
     # qq_forward 的转发候选是群历史的第二份副本，只清前者等于没清。
     state._adapter.group_content_records.clear()
-    state._adapter.echo_recent.clear()
-    state._adapter.echo_last.clear()
+    state._adapter.echoes.clear()
     state._adapter.group_member_cache.clear()
     state._adapter.trigger_cooldown.forget_all()
     state._adapter.quiet_waits.cancel_all()

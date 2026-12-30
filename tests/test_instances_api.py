@@ -17,6 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import supervisor.admin_api as admin_api  # noqa: E402
 import supervisor.instances as instances  # noqa: E402
+from platforms.descriptor import PlatformDescriptor  # noqa: E402
+from platforms.registry import register_platform, unregister_platform  # noqa: E402
 from supervisor import provisioning  # noqa: E402
 from supervisor.api import create_app  # noqa: E402
 from supervisor.config_store import ConfigStore  # noqa: E402
@@ -56,12 +58,21 @@ def scaffolded(monkeypatch: pytest.MonkeyPatch) -> list[provisioning.Plan]:
     def scaffold(plan: provisioning.Plan, workspace_root: Path) -> None:
         built.append(plan)
         save_instance(
-            workspace_root, instance_id=plan.instance_id, label=plan.label, idx=plan.idx,
-            platform=plan.platform, account=plan.account,
+            workspace_root, instance_id=plan.instance_id, label=plan.label, idx=plan.idx, accounts=plan.accounts,
         )
 
     monkeypatch.setattr(provisioning, "scaffold", scaffold)
     return built
+
+
+@pytest.fixture
+def otherchat():
+    platform = PlatformDescriptor(id="otherchat", display_name="别的平台", short_name="别的平台")
+    register_platform(platform)
+    try:
+        yield platform
+    finally:
+        unregister_platform(platform.id)
 
 
 @pytest.fixture
@@ -117,7 +128,7 @@ class TestListing:
     def test_each_row_says_whether_it_is_the_one_you_are_on(
         self, call, workspace: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        save_instance(workspace, instance_id="rong", label="主号", idx=0, platform="qq", account="1000000001")
+        save_instance(workspace, instance_id="rong", label="主号", idx=0, accounts={"qq": "1000000001"})
         save_instance(workspace, instance_id="koki", label="小号", idx=1)
         monkeypatch.setenv("CLONOTH_URL_PREFIX", "/i/koki")
 
@@ -127,11 +138,11 @@ class TestListing:
         assert body["instances"] == [
             {
                 "id": "rong", "label": "主号", "path": "", "idx": 0,
-                "platform": "qq", "account": "1000000001", "current": False,
+                "accounts": {"qq": "1000000001"}, "current": False,
             },
             {
                 "id": "koki", "label": "小号", "path": "/i/koki", "idx": 1,
-                "platform": "qq", "account": "", "current": True,
+                "accounts": {"qq": ""}, "current": True,
             },
         ]
 
@@ -182,7 +193,7 @@ class TestCreate:
     ) -> None:
         response = call(
             "POST", "/v1/instances",
-            json={"id": "koki", "label": "小号", "platform": "qq", "account": "1000000002"},
+            json={"id": "koki", "label": "小号", "accounts": {"qq": "1000000002"}},
         )
 
         assert response.status_code == 200
@@ -190,7 +201,7 @@ class TestCreate:
             "id": "koki", "label": "小号", "idx": 1, "prefix": "/i/koki",
             "ports": {"supervisor": 8775, "bot": 8090, "bridge": 8779, "napcat": 6199},
             "workspace": str(provisioning.data_root(workspace) / "koki"),
-            "platform": "qq", "account": "1000000002",
+            "accounts": {"qq": "1000000002"},
         }
         assert [plan.instance_id for plan in scaffolded] == ["koki"]
         assert units == ["kazebot-provision@koki.service"]
@@ -198,22 +209,22 @@ class TestCreate:
     def test_an_old_console_still_gets_its_one_platform_through(
         self, call, units: list[str], scaffolded: list[provisioning.Plan],
     ) -> None:
-        # 没刷新页面的控制台还发着「平台 id: 账号」的映射。
-        body = call("POST", "/v1/instances", json={"id": "koki", "accounts": {"qq": "1000000002"}}).json()
+        # 没刷新页面的控制台还发着单独的 platform 加 account。
+        body = call("POST", "/v1/instances", json={"id": "koki", "platform": "qq", "account": "1000000002"}).json()
 
-        assert (body["platform"], body["account"]) == ("qq", "1000000002")
+        assert body["accounts"] == {"qq": "1000000002"}
 
-    def test_an_old_console_asking_for_two_platforms_at_once_is_refused(
-        self, call, units: list[str], scaffolded: list[provisioning.Plan],
+    def test_several_channels_are_planned_in_the_order_they_were_asked_for(
+        self, call, units: list[str], scaffolded: list[provisioning.Plan], otherchat,
     ) -> None:
         response = call(
             "POST", "/v1/instances",
-            json={"id": "koki", "accounts": {"qq": "1000000002", "telegram": "@koki"}},
+            json={"id": "koki", "accounts": {otherchat.id: "", "qq": "1000000002"}},
         )
 
-        assert response.status_code == 400
-        assert "一个实例只跑一个平台" in response.json()["detail"]
-        assert scaffolded == [] and units == []
+        assert response.status_code == 200
+        assert list(response.json()["accounts"].items()) == [(otherchat.id, ""), ("qq", "1000000002")]
+        assert [dict(plan.accounts) for plan in scaffolded] == [{otherchat.id: "", "qq": "1000000002"}]
 
     def test_the_roster_is_claimed_before_root_is_asked_to_start(
         self, call, units: list[str], scaffolded: list[provisioning.Plan], monkeypatch: pytest.MonkeyPatch,
@@ -242,7 +253,7 @@ class TestCreate:
     ) -> None:
         body = call("POST", "/v1/instances", json={"id": "koki"}).json()
 
-        assert body["label"] == "koki" and (body["platform"], body["account"]) == ("qq", "")
+        assert body["label"] == "koki" and body["accounts"] == {"qq": ""}
 
     @pytest.mark.parametrize("body,refusal", [
         ({"id": "Koki"}, "实例名"),
@@ -254,6 +265,9 @@ class TestCreate:
         ({"id": "koki", "accounts": {"nowhere": "1"}}, "不认识的平台"),
         ({"id": "koki", "accounts": {"qq": "abc"}}, "账号写法不对"),
         ({"id": "koki", "accounts": ["qq"]}, "accounts"),
+        ({"id": "koki", "accounts": {}}, "accounts"),
+        ({"id": "koki", "accounts": {"": "1000000002"}}, "没写平台"),
+        ({"id": "koki", "accounts": {"qq": "1000000002", "onebot": "1000000003"}}, "写了两遍"),
     ])
     def test_a_refused_plan_never_reaches_root(
         self, call, units: list[str], scaffolded: list[provisioning.Plan],
@@ -277,9 +291,9 @@ class TestCreate:
     def test_a_number_another_instance_holds_is_refused(
         self, call, units: list[str], scaffolded: list[provisioning.Plan], workspace: Path,
     ) -> None:
-        save_instance(workspace, instance_id="rong", label="主号", idx=0, platform="qq", account="1000000001")
+        save_instance(workspace, instance_id="rong", label="主号", idx=0, accounts={"qq": "1000000001"})
 
-        response = call("POST", "/v1/instances", json={"id": "koki", "platform": "qq", "account": "1000000001"})
+        response = call("POST", "/v1/instances", json={"id": "koki", "accounts": {"qq": "1000000001"}})
 
         assert response.status_code == 400 and "已经归实例 主号 管了" in response.json()["detail"]
         assert units == []

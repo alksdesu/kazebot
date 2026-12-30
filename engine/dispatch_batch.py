@@ -9,6 +9,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from clonoth_runtime import get_int, get_str
+from providers.base import MEDIA_KINDS
 
 from .attachments import is_allowed_attachment_path
 
@@ -55,7 +56,7 @@ DEFAULT_MAX_LIVE = 16
 MAX_DEPTH_CEILING = 32
 MAX_LIVE_CEILING = 256
 
-_ATTACHMENT_TYPES = frozenset({"image", "file"})
+_ATTACHMENT_TYPES = frozenset({"image", "file", *MEDIA_KINDS})
 # engine 每一步、supervisor 每个批次都现读上限，同一个写错的值只提醒一次
 _WARNED_LIMIT_VALUES: set[tuple[str, str]] = set()
 

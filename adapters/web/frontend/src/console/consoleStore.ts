@@ -615,16 +615,26 @@ export function useInputRule(name: string): ConfigInputRule | null {
   return useConsoleStore((state) => readInputRule(state, name));
 }
 
+const wordToken = (raw: string, rule: ConfigInputRule): string => (rule.trim === false ? raw : raw.trim());
+
+/** 判一个词合不合规。WordList 要用它区分「不合规」和「已存在」两种拒绝。 */
+export function wordIsValid(raw: string, rule: ConfigInputRule | null): boolean {
+  if (rule?.kind !== 'word') return false;
+  const token = wordToken(raw, rule);
+  if (!token) return false;
+  // 带格式的词表（飞书的 open_id、chat_id）：收下了不合规的，保存后会被 bot 丢掉。
+  return !rule.pattern || new RegExp(rule.pattern).test(token);
+}
+
 /** 往词表里加一个词。规则来自公布的 input_rules，别在这儿重写一份。 */
 export function addWord(
   words: readonly string[],
   raw: string,
   rule: ConfigInputRule | null,
 ): readonly string[] {
-  if (rule?.kind !== 'word') return words;
-  const token = rule.trim === false ? raw : raw.trim();
-  if (!token || words.includes(token)) return words;
-  return [...words, token];
+  if (!rule || !wordIsValid(raw, rule)) return words;
+  const token = wordToken(raw, rule);
+  return words.includes(token) ? words : [...words, token];
 }
 
 // 同样引用稳定。号码表和词表分开两个空值，免得类型上互相串。
@@ -680,6 +690,20 @@ const NO_RUNTIME: PlatformRuntimeFacts = {};
 /** bot 公布的运行期事实。没上报时给同一个空对象，别每次造新的。 */
 export function useRuntime(): PlatformRuntimeFacts {
   return useConsoleStore((state) => state.live?.state?.runtime || NO_RUNTIME);
+}
+
+/** 适配进程的处境。unknown 是实况一次都还没读回来，不等于没在跑。 */
+export type AdapterProcess = 'unknown' | 'live' | 'stale' | 'down';
+
+export function readAdapterProcess(state: ConsoleState): AdapterProcess {
+  const { live } = state;
+  if (!live) return 'unknown';
+  if (!live.published) return 'down';
+  return live.stale ? 'stale' : 'live';
+}
+
+export function useAdapterProcess(): AdapterProcess {
+  return useConsoleStore(readAdapterProcess);
 }
 
 /** bot 公布的掉线恢复处境。没公布时各项是空值。 */

@@ -9,7 +9,7 @@ import json
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from engine.memory_namespace import conversation_namespace, is_namespace_conversation_key
 from platforms.descriptor import (
@@ -24,8 +24,8 @@ from platforms.live import read_live_state
 from platforms.registry import (
     all_platforms,
     conversation_channel,
-    current_platform,
     platform_state_path,
+    running_platforms,
     stable_key_pattern,
 )
 
@@ -63,33 +63,36 @@ def is_runtime_copy_session(session_id: str) -> bool:
 
 @dataclass(frozen=True)
 class AccountScope:
-    """本实例当前登录账号名下的会话键。
+    """本实例各渠道当前登录账号名下的会话键，按平台 id。
 
     摘要带账号作用域，换号后同一个群另起一条，两个号的会话会并排堆在列表里。
-    密钥只有 bot 进程有，这里只消费它算好的集合；bot 没公布过时无从判断，一律算当前。
-    别的平台的会话是换平台之前留下的，这个实例已经不跑那个平台，不算当前。
+    密钥只有 bot 进程有，这里只消费它算好的集合；哪个渠道的 bot 没公布过就无从判断，它的会话一律算当前（记成 None）。
+    不在这里面的平台，会话是撤掉那个渠道之前留下的，不算当前。
     """
 
-    platform: str
-    keys: frozenset[str] | None
+    keys: Mapping[str, frozenset[str] | None]
 
     def is_current(self, conversation_key: str) -> bool:
         found = conversation_channel(conversation_key)
         if found is None or found[1].kind not in CONVERSATION_KINDS:
             return True
-        if found[0].id != self.platform:
+        if found[0].id not in self.keys:
             return False
-        return self.keys is None or conversation_key in self.keys
+        published = self.keys[found[0].id]
+        return published is None or conversation_key in published
+
+
+def _published_scope_keys(workspace_root: Path, platform: PlatformDescriptor) -> frozenset[str] | None:
+    published = read_live_state(platform, workspace_root).get("scope_conversation_keys")
+    if not isinstance(published, list):
+        return None
+    return frozenset(str(key) for key in published if str(key or "").strip())
 
 
 def account_scope(workspace_root: Path) -> AccountScope:
-    platform = current_platform()
-    published = read_live_state(platform, workspace_root).get("scope_conversation_keys")
-    keys = (
-        frozenset(str(key) for key in published if str(key or "").strip())
-        if isinstance(published, list) else None
-    )
-    return AccountScope(platform=platform.id, keys=keys)
+    return AccountScope(keys={
+        platform.id: _published_scope_keys(workspace_root, platform) for platform in running_platforms()
+    })
 
 
 class _DisplayNames:

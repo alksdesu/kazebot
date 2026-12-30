@@ -26,7 +26,7 @@ from platforms.builtin import QQ_NAPCAT
 from platforms.descriptor import HOOK_ACCOUNT_OPS, PlatformDescriptor
 from platforms.ids import normalize_id
 from platforms.live import read_live_status
-from platforms.registry import MissingPlatformHook, all_platforms, platform_hook
+from platforms.registry import MissingPlatformHook, platform_hook, running_platforms
 from platforms.wording import name_with
 
 from .admin_api import verify_admin_token
@@ -122,9 +122,9 @@ class PlatformAccounts:
             return found
 
     def watched_platforms(self) -> tuple[PlatformDescriptor, ...]:
-        """有账号运维钩子的平台。目前只有 QQ 声明了，别的平台加了钩子就自动进来。"""
+        """本实例在跑、又有账号运维钩子的渠道：没在跑的平台没有号可查，轮询它只会刷一串连不上。"""
         found = []
-        for platform in all_platforms():
+        for platform in running_platforms():
             try:
                 platform_hook(platform, HOOK_ACCOUNT_OPS)
             except MissingPlatformHook:

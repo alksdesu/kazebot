@@ -139,7 +139,7 @@ class TestNotice:
         data: dict[str, Any] = {}
         await _notice(runtime, capture, data, at=clock["now"])
         clock["now"] += 30.0
-        data["_qq_final_reply_sent"] = True
+        data["_final_reply_sent"] = True
         await _notice(runtime, capture, data, at=clock["now"])
 
         assert len(capture.sent) == 1

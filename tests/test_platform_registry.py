@@ -44,8 +44,10 @@ from platforms.registry import (  # noqa: E402
     alias_numbering_path,
     all_platforms,
     conversation_channel,
-    current_platform,
-    current_platform_id,
+    declared_platform_names,
+    join_platform_names,
+    running_platforms,
+    split_platform_names,
     features_module,
     find_platform,
     get_platform,
@@ -149,8 +151,8 @@ class TestLookups:
         assert pattern.search("agent:x:qq_forward:" + "c" * 24) is None
 
 
-class TestTheInstancePlatform:
-    """一个实例只跑一个平台，运行期处处认 CLONOTH_PLATFORM 这一个值。"""
+class TestTheInstancePlatforms:
+    """一个实例跑哪几个渠道，运行期处处认 CLONOTH_PLATFORM 这一个值。"""
 
     @pytest.mark.parametrize("name", ["qq", "  QQ  ", "onebot", "onebot11"])
     def test_a_platform_id_or_a_historical_alias_names_it(self, name: str) -> None:
@@ -179,38 +181,66 @@ class TestTheInstancePlatform:
 
     def test_an_instance_that_does_not_say_runs_qq(self) -> None:
         # 改造前的实例 .env 里没有这一行，那时候能跑的只有 QQ。
-        assert current_platform_id({}) == DEFAULT_PLATFORM_ID == "qq"
-        assert current_platform({}) is QQ_NAPCAT
+        assert declared_platform_names({}) == (DEFAULT_PLATFORM_ID,) == ("qq",)
+        assert running_platforms({}) == (QQ_NAPCAT,)
 
-    @pytest.mark.parametrize("raw", ["", "   "])
+    @pytest.mark.parametrize("raw", ["", "   ", ",", " , ,"])
     def test_a_blank_declaration_is_the_same_as_not_saying(self, raw: str) -> None:
-        assert current_platform({PLATFORM_ENV: raw}) is QQ_NAPCAT
+        assert running_platforms({PLATFORM_ENV: raw}) == (QQ_NAPCAT,)
 
     @pytest.mark.parametrize("raw", ["  QQ  ", "onebot", "onebot11"])
     def test_a_declaration_goes_through_the_same_naming(self, raw: str) -> None:
-        assert current_platform_id({PLATFORM_ENV: raw}) == raw.strip().lower()
-        assert current_platform({PLATFORM_ENV: raw}) is QQ_NAPCAT
+        assert declared_platform_names({PLATFORM_ENV: raw}) == (raw.strip().lower(),)
+        assert running_platforms({PLATFORM_ENV: raw}) == (QQ_NAPCAT,)
 
     def test_the_declared_platform_is_the_one_registered_under_that_id(
         self, telegram: PlatformDescriptor,
     ) -> None:
-        assert current_platform({PLATFORM_ENV: "telegram"}) is telegram
+        assert running_platforms({PLATFORM_ENV: "telegram"}) == (telegram,)
+
+    def test_several_channels_run_in_the_order_they_are_declared(self, telegram: PlatformDescriptor) -> None:
+        assert running_platforms({PLATFORM_ENV: "telegram,qq"}) == (telegram, QQ_NAPCAT)
+        assert running_platforms({PLATFORM_ENV: " QQ , Telegram ,"}) == (QQ_NAPCAT, telegram)
+
+    @pytest.mark.parametrize("raw", ["qq,qq", "qq,onebot", "onebot11, QQ ,qq"])
+    def test_a_platform_named_twice_runs_once(self, raw: str) -> None:
+        # 历史别名和 id 指的是同一个平台，各起一个进程会抢同一份会话。
+        assert running_platforms({PLATFORM_ENV: raw}) == (QQ_NAPCAT,)
 
     @pytest.mark.parametrize("raw", ["nowhere", "qq_group", "telegram"])
     def test_a_declaration_nobody_registered_is_refused(self, raw: str) -> None:
         # 带着一个不存在的平台跑下去，会话、记忆和维护都会落到一个没人认的 id 下。
-        assert current_platform_id({PLATFORM_ENV: raw}) == raw
+        assert declared_platform_names({PLATFORM_ENV: raw}) == (raw,)
         with pytest.raises(UnknownPlatform):
-            current_platform({PLATFORM_ENV: raw})
+            running_platforms({PLATFORM_ENV: raw})
+
+    def test_one_unknown_name_refuses_the_whole_declaration(self) -> None:
+        # 只起认得的那几个，等于替人决定少跑一个渠道。
+        with pytest.raises(UnknownPlatform, match="nowhere"):
+            running_platforms({PLATFORM_ENV: "qq,nowhere"})
 
     def test_without_an_environ_it_reads_the_process_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(PLATFORM_ENV, raising=False)
-        assert current_platform() is QQ_NAPCAT
+        assert running_platforms() == (QQ_NAPCAT,)
 
         monkeypatch.setenv(PLATFORM_ENV, "nowhere")
-        assert current_platform_id() == "nowhere"
+        assert declared_platform_names() == ("nowhere",)
         with pytest.raises(UnknownPlatform):
-            current_platform()
+            running_platforms()
+
+    @pytest.mark.parametrize(
+        ("raw", "names"),
+        [
+            ("qq", ("qq",)),
+            (" QQ , feishu ", ("qq", "feishu")),
+            ("qq,,feishu,qq", ("qq", "feishu")),
+            ("", ()),
+            (None, ()),
+        ],
+    )
+    def test_a_declaration_splits_into_names_and_joins_back(self, raw: object, names: tuple[str, ...]) -> None:
+        assert split_platform_names(raw) == names
+        assert split_platform_names(join_platform_names(names)) == names
 
     def test_it_is_a_lookup_error(self) -> None:
         # 老的按 LookupError/KeyError 兜的调用方不能因为换了类型漏掉。
@@ -560,12 +590,29 @@ class TestCoreRecognisesANewPlatform:
         live.write_text(json.dumps({"scope_conversation_keys": [_TG_GROUP]}), encoding="utf-8")
         accounts = account_scope(tmp_path)
 
-        assert accounts.platform == telegram.id
+        assert accounts.keys == {telegram.id: frozenset({_TG_GROUP})}
         assert accounts.is_current(_TG_GROUP) is True
         assert accounts.is_current(_TG_PRIVATE) is False
-        # QQ 的会话是换平台之前留下的，这个实例已经不跑它；内部入口的会话不参与归属。
+        # QQ 的会话是撤掉那个渠道之前留下的，这个实例已经不跑它；内部入口的会话不参与归属。
         assert accounts.is_current(_QQ_GROUP) is False
         assert accounts.is_current("web:console") is True
+
+    def test_account_scope_covers_every_channel_the_instance_runs(
+        self, tmp_path: Path, telegram: PlatformDescriptor, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # 两个渠道各算各的：一个公布过就按它公布的认，另一个没公布过，它的会话一律算当前。
+        from supervisor.conversation_labels import account_scope
+
+        monkeypatch.setenv(PLATFORM_ENV, f"qq,{telegram.id}")
+        live = platform_state_path(telegram, STATE_LIVE, tmp_path)
+        live.parent.mkdir(parents=True)
+        live.write_text(json.dumps({"scope_conversation_keys": [_TG_GROUP]}), encoding="utf-8")
+        accounts = account_scope(tmp_path)
+
+        assert accounts.keys == {"qq": None, telegram.id: frozenset({_TG_GROUP})}
+        assert accounts.is_current(_TG_GROUP) is True
+        assert accounts.is_current(_TG_PRIVATE) is False
+        assert accounts.is_current(_QQ_GROUP) is True
 
     def test_a_platform_that_never_published_claims_all_of_its_own(
         self, tmp_path: Path, telegram: PlatformDescriptor, monkeypatch: pytest.MonkeyPatch,
@@ -576,7 +623,7 @@ class TestCoreRecognisesANewPlatform:
         monkeypatch.setenv(PLATFORM_ENV, telegram.id)
         accounts = account_scope(tmp_path)
 
-        assert accounts.keys is None
+        assert accounts.keys == {telegram.id: None}
         assert accounts.is_current(_TG_GROUP) is True
         assert accounts.is_current(_TG_PRIVATE) is True
         assert accounts.is_current(_QQ_GROUP) is False
@@ -584,7 +631,7 @@ class TestCoreRecognisesANewPlatform:
     def test_the_other_platform_left_behind_state_does_not_count(
         self, tmp_path: Path, telegram: PlatformDescriptor, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        # 换过平台的实例盘上还留着旧平台的快照，读它等于拿早已不跑的 bot 说的话当真。
+        # 撤掉过渠道的实例盘上还留着那个平台的快照，读它等于拿早已不跑的 bot 说的话当真。
         from supervisor.conversation_labels import account_scope
 
         monkeypatch.delenv(PLATFORM_ENV, raising=False)
@@ -593,7 +640,7 @@ class TestCoreRecognisesANewPlatform:
         live.write_text(json.dumps({"scope_conversation_keys": [_TG_GROUP]}), encoding="utf-8")
         accounts = account_scope(tmp_path)
 
-        assert accounts.platform == "qq" and accounts.keys is None
+        assert accounts.keys == {"qq": None}
         assert accounts.is_current(_TG_GROUP) is False
         assert accounts.is_current(_QQ_GROUP) is True
 
@@ -742,16 +789,23 @@ class TestAWrongPlatformStopsTheProcess:
 
         assert exited.value.code == CONFIG_ERROR_EXIT_CODE
 
-    def test_the_qq_adapter_refuses_an_instance_that_runs_another_platform(
+    def test_the_qq_adapter_refuses_an_instance_that_does_not_run_qq(
         self, bot_entry, telegram: PlatformDescriptor, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        # 两个平台的进程挂在同一个工作区，会话和记忆会混成一份。
+        # 没人要它接 QQ，起了就是往这个工作区的会话和记忆里混进一个没声明的渠道。
         monkeypatch.setenv(PLATFORM_ENV, telegram.id)
 
         with pytest.raises(SystemExit) as exited:
             bot_entry._require_qq_instance()
 
         assert exited.value.code == 78
+
+    def test_the_qq_adapter_starts_beside_another_channel(
+        self, bot_entry, telegram: PlatformDescriptor, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PLATFORM_ENV, f"{telegram.id},qq")
+
+        assert bot_entry._require_qq_instance() is None
 
     @pytest.mark.parametrize("declared", [None, "qq", "  QQ  ", "onebot", "onebot11"])
     def test_the_qq_adapter_starts_on_a_qq_instance(
@@ -786,6 +840,8 @@ class TestAWrongPlatformStopsTheProcess:
         ("kazebot@.service", "98 78"),
         ("kazebot-qq.service", "78"),
         ("kazebot-qq@.service", "78"),
+        ("kazebot-feishu.service", "78"),
+        ("kazebot-feishu@.service", "78"),
     ])
     def test_the_units_do_not_restart_on_a_config_error(self, unit: str, expected: str) -> None:
         # 反复拉起一个起不来的进程，只会把日志刷满，真正的原因翻不到。

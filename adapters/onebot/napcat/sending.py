@@ -90,23 +90,11 @@ def _emoji_image(file: str) -> MessageSegment:
 
 
 def _bind_qq_reply_waiter(conversation_key: str, inbound_seq: int) -> None:
-    waiter = state._adapter.qq_waiting_replies.get(conversation_key)
-    if waiter is not None and inbound_seq > 0:
-        waiter.inbound_seq = inbound_seq
-        if inbound_seq in state._adapter.qq_completed_replies:
-            waiter.event.set()
+    state._adapter.reply_waiters.bind(conversation_key, inbound_seq)
 
 
 def _mark_qq_reply_finished(inbound_seq: int) -> None:
-    if inbound_seq <= 0:
-        return
-    state._adapter.qq_completed_replies[inbound_seq] = None
-    state._adapter.qq_completed_replies.move_to_end(inbound_seq)
-    while len(state._adapter.qq_completed_replies) > 512:
-        state._adapter.qq_completed_replies.popitem(last=False)
-    for waiter in state._adapter.qq_waiting_replies.values():
-        if waiter.inbound_seq == inbound_seq:
-            waiter.event.set()
+    state._adapter.reply_waiters.finished(inbound_seq)
 
 
 def _message_dedup_text(message: Any) -> str:
@@ -470,7 +458,7 @@ async def _send_qq_message(
     )
     if not claim.acquired:
         common.logger.info("onebot_send_duplicate", extra={**fields, "claim_state": claim.state})
-        await task_receipts.report(context, target, "message", key, "sent" if claim.state == "sent" else "unknown")
+        await task_receipts.report(context, target, "message", key, task_receipts.claimed_status(claim.state))
         platform_message_id = await state._adapter.outbound_idempotency.sent_message_id(key)
         if sticker_delivery_id:
             await emotes._reconcile_sticker_receipts(sticker_delivery_id)

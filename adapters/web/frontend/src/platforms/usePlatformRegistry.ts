@@ -24,10 +24,13 @@ export function toDescriptor(row: PlatformSummary): PlatformDescriptor | null {
     id: row.id,
     displayName: row.display_name || row.id,
     shortName: row.short_name || row.id,
+    // 认不出的写法按不透明 ID 算：当成数字的话，带字母的账号在表单里填不进去。
+    idShape: row.id_shape === 'numeric' ? 'numeric' : 'string',
     channels: (Array.isArray(row.channels) ? row.channels : [])
       .filter((channel) => channel?.name && KINDS.has(channel.kind))
       .map((channel) => ({ name: channel.name, kind: channel.kind as ChannelKind, hashed: channel.hashed !== false })),
     hasConfig: Boolean(row.has_config),
+    hooks: (Array.isArray(row.hooks) ? row.hooks : []).filter((hook): hook is string => typeof hook === 'string'),
     entrypoints: (Array.isArray(row.entrypoints) ? row.entrypoints : [])
       .filter((entry): entry is string => typeof entry === 'string' && entry.length > 0),
     connectionPeer: typeof row.connection_peer === 'string' ? row.connection_peer : '',
@@ -43,9 +46,9 @@ export function usePlatformRegistry(): void {
     if (!token) return;
     const request = requests.begin('platforms');
     void getPlatforms(token)
-      .then(({ platforms, current }) => {
+      .then(({ platforms, running }) => {
         if (!request.isCurrent()) return;
-        adoptPlatforms(platforms.map(toDescriptor).filter((row): row is PlatformDescriptor => row !== null), current);
+        adoptPlatforms(platforms.map(toDescriptor).filter((row): row is PlatformDescriptor => row !== null), running);
       })
       .catch((failure) => {
         if (request.isCurrent()) settlePlatforms(errorMessage(failure, '平台清单读取失败'));

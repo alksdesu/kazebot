@@ -45,7 +45,7 @@ from engine.inference.tool_format import (  # noqa: E402
 )
 from engine.node import Node  # noqa: E402
 from engine.prompt import finalize_system_tail  # noqa: E402
-from engine.runner import _message_to_history_dict, _strip_images_from_content, _strip_trailing_pseudo_call  # noqa: E402
+from engine.runner import _message_to_history_dict, _strip_attachments_from_content, _strip_trailing_pseudo_call  # noqa: E402
 from providers.anthropic import AnthropicProvider  # noqa: E402
 from providers.base import ProviderResponse  # noqa: E402
 from providers.deepseek import DeepSeekProvider  # noqa: E402
@@ -173,7 +173,7 @@ class TestReloadFromStore:
 
         restored = _message_to_history_dict(message, current_task_id="new")
 
-        assert restored["content"] == _strip_images_from_content(content)
+        assert restored["content"] == _strip_attachments_from_content(content)
         assert restored["reasoning_content"] == "图里有猫"
 
 

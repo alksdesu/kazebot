@@ -18,6 +18,7 @@ import {
   readInputRule,
   readTristate,
   setByPath,
+  wordIsValid,
   type ConfigConsoleStore,
 } from '../console/consoleStore';
 import { BLOCK_COMMENTS_DROPPED, WHOLE_FILE_REWRITTEN } from '../console/yamlRewrite';
@@ -33,6 +34,8 @@ const PATHS: Record<string, string> = {
 
 // bot 公布的那份词表规则，逐字照抄 live_config 的 WORD_INPUT_RULE。
 const WORD_RULE: ConfigInputRule = { kind: 'word', trim: true };
+// 飞书名单的规则，逐字照抄 adapters/feishu/live_config.py 的 OPEN_ID_PATTERN。
+const OPEN_ID_RULE: ConfigInputRule = { kind: 'word', trim: true, pattern: '^ou_[0-9A-Za-z]+$' };
 
 const dumpedWords = (words: string[]): string[] =>
   mergeDraft('', { keyword_words: words }, PATHS).content
@@ -399,6 +402,32 @@ describe('addWord', () => {
     const words = ['咪啪'];
 
     expect(addWord(words, '   ', WORD_RULE)).toBe(words);
+  });
+
+  it('takes only what matches the pattern the bot published', () => {
+    // 收下了不合规的，保存后会被 bot 丢掉，看起来像界面把输入吞了。
+    const ids = ['ou_a1'];
+
+    expect(addWord(ids, ' ou_b2 ', OPEN_ID_RULE)).toEqual(['ou_a1', 'ou_b2']);
+    expect(addWord(ids, 'oc_b2', OPEN_ID_RULE)).toBe(ids);
+    expect(addWord(ids, '10001', OPEN_ID_RULE)).toBe(ids);
+  });
+});
+
+describe('wordIsValid', () => {
+  it('tells a malformed entry from one that is merely already listed', () => {
+    expect(wordIsValid('ou_a1', OPEN_ID_RULE)).toBe(true);
+    expect(wordIsValid('ou a1', OPEN_ID_RULE)).toBe(false);
+  });
+
+  it('accepts any non-blank word when no pattern is published', () => {
+    expect(wordIsValid('咪 啪！', WORD_RULE)).toBe(true);
+    expect(wordIsValid('   ', WORD_RULE)).toBe(false);
+  });
+
+  it('refuses everything until the bot publishes a rule', () => {
+    expect(wordIsValid('咪啪', null)).toBe(false);
+    expect(wordIsValid('10001', { kind: 'id', pattern: '^[0-9]+$' })).toBe(false);
   });
 });
 
@@ -929,8 +958,10 @@ describe('没确认生效的提示', () => {
     id: 'otherchat',
     displayName: 'OtherChat',
     shortName: 'Other',
+    idShape: 'string',
     channels: [{ name: 'other_group', kind: 'group', hashed: true }],
     hasConfig: true,
+    hooks: [],
     entrypoints: ['otherchat_bot.py'],
     connectionPeer: 'OtherChat 网关',
     connectionHint: '检查网关地址',

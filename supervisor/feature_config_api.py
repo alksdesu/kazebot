@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from platforms.descriptor import PlatformDescriptor
 from platforms.live import live_status, read_live_state, same_file
-from platforms.registry import current_platform, features_module, get_platform
+from platforms.registry import features_module, get_platform, running_platforms
 
 from . import config_files
 from .admin_api import verify_admin_token
@@ -39,11 +39,12 @@ def write_features_raw(workspace_root: Path, content: str, *, base_hash: str | N
 
 
 def _unknown_detail(workspace_root: Path, unknown: list[str]) -> str:
-    """拒收的路径里是本实例平台专属项的，指明该写进平台的配置文件。"""
+    """拒收的路径里是本实例某个渠道专属项的，指明该写进那个平台的配置文件。"""
     owners: dict[str, list[str]] = {}
-    platform = current_platform()
-    published = read_live_state(platform, workspace_root).get("paths")
-    if isinstance(published, dict):
+    for platform in running_platforms():
+        published = read_live_state(platform, workspace_root).get("paths")
+        if not isinstance(published, dict):
+            continue
         for path in sorted(set(unknown) & set(published.values())):
             owners.setdefault(path, []).append(platform.display_name)
     parts: list[str] = []
@@ -96,7 +97,7 @@ def features_state(workspace_root: Path, config: Any) -> dict[str, Any]:
     path = features_file(workspace_root)
     state = config.state_payload()
     current = state["file"]
-    platforms = [platform_adoption(workspace_root, current_platform(), path, current)]
+    platforms = [platform_adoption(workspace_root, platform, path, current) for platform in running_platforms()]
     running = [entry for entry in platforms if entry["published"] and not entry["stale"]]
     features = features_module()
     published = published_states(workspace_root)

@@ -223,6 +223,16 @@ class TestBinding:
         assert (report.backup_dir / conversation_namespace(stable) / "book.yaml").is_file()
         assert (report.backup_dir / "data" / "sessions.json").is_file()
 
+    def test_the_entry_node_of_the_old_platform_is_not_carried_over(self, tmp_path: Path) -> None:
+        _seed(tmp_path)
+        _target_ready(tmp_path)
+        registry = session_registry_path(tmp_path)
+        registry.write_text(json.dumps({"sid-1": {**_session(tmp_path), "entry_node_id": "qq.orchestrator"}}), encoding="utf-8")
+
+        bind.run_binding(workspace=tmp_path, source_real=QQ_REAL, target_real=MX_REAL, apply=True)
+
+        assert _session(tmp_path)["entry_node_id"] == ""
+
     def test_legacy_unscoped_data_ends_up_under_the_target_account(self, tmp_path: Path) -> None:
         stable = _seed(tmp_path, account="")
         _target_ready(tmp_path)

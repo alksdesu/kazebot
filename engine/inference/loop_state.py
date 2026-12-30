@@ -16,6 +16,7 @@ from providers.base import BaseProvider
 from ..node import Node
 from ..context_store import save_context_snapshot, write_context_snapshot
 from ..conversation_store import ConversationWriter, WriteFailure
+from ..memory_origin import task_origin
 
 if TYPE_CHECKING:
     from ..context import RunContext
@@ -301,7 +302,7 @@ def context_archive_session_id(rctx: Any) -> str:
 
 # ToolContext 之外挂在实例上的节点级属性；后台快照要照这份清单一起复制
 TOOL_CONTEXT_EXTRA_ATTRS: tuple[str, ...] = (
-    "_node_id", "_node_extra", "_memory_subjects",
+    "_node_id", "_node_extra", "_memory_subjects", "_memory_origin",
     "_route_conversation_key", "_parent_conversation_key",
     "_context_archive_session_id",
 )
@@ -350,6 +351,7 @@ def attach_node_scope(ctx: ToolContext, node: Node, task_context: dict[str, Any]
     # 记忆工具要落到发起会话的 namespace，和注入侧算出同一个答案。
     ctx._route_conversation_key = str(task_context.get("route_conversation_key") or "")  # type: ignore[attr-defined]
     ctx._parent_conversation_key = str(task_context.get("parent_conversation_key") or "")  # type: ignore[attr-defined]
+    ctx._memory_origin = task_origin(task_context)  # type: ignore[attr-defined]
 
 
 def _persist_ctx(ls: _LoopState, step_count: int) -> str:
